@@ -16,6 +16,12 @@ Windows desktop reminder app that shows a full-screen alert on every monitor eve
 2. Build `x64` or `Win32`
 3. Run the generated `ReminderApp.exe`
 
+## Download from Release
+
+1. unzip the file
+2. execute the reminder.exe
+3. setting.ini for config
+
 ## Config
 
 The app reads `settings.ini` from the executable directory.
