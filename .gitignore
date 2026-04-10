@@ -1,0 +1,10 @@
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.sln
+*.vcxproj.user
+bin/
+bin-int/
+*.codemap
+*.vs
