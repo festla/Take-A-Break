@@ -41,6 +41,10 @@ constexpr int IDC_BOTTOM_COLOR_PREVIEW = 50009;
 constexpr int IDC_SAVE_BUTTON = 50010;
 constexpr int IDC_CANCEL_BUTTON = 50011;
 constexpr int IDC_TEST_BUTTON = 50012;
+constexpr int IDC_PRESET_GREEN = 50013;
+constexpr int IDC_PRESET_BLUE = 50014;
+constexpr int IDC_PRESET_WARM = 50015;
+constexpr int IDC_PRESET_DARK = 50016;
 
 struct ReminderConfig
 {
@@ -637,8 +641,25 @@ void UpdateAnimation()
     }
 
     const DWORD cycleElapsed = elapsed % static_cast<DWORD>(cycleDuration);
+    const DWORD cycleIndex = elapsed / static_cast<DWORD>(cycleDuration);
+    const bool isLastCycle = cycleIndex >= static_cast<DWORD>(cycleCount - 1);
+
     BYTE alpha = 40;
-    if (cycleElapsed < static_cast<DWORD>(fadeDuration))
+    if (isLastCycle)
+    {
+        const DWORD lastCycleStart = static_cast<DWORD>(cycleCount - 1) * static_cast<DWORD>(cycleDuration);
+        const DWORD lastElapsed = elapsed > lastCycleStart ? (elapsed - lastCycleStart) : 0;
+        if (lastElapsed < static_cast<DWORD>(fadeDuration))
+        {
+            const double p = static_cast<double>(lastElapsed) / static_cast<double>(fadeDuration);
+            alpha = static_cast<BYTE>(40 + p * 215);
+        }
+        else
+        {
+            alpha = 255;
+        }
+    }
+    else if (cycleElapsed < static_cast<DWORD>(fadeDuration))
     {
         const double p = static_cast<double>(cycleElapsed) / static_cast<double>(fadeDuration);
         alpha = static_cast<BYTE>(40 + p * 215);
@@ -695,6 +716,31 @@ void SetChildWindowFont(HWND parent, HFONT font)
     }
 }
 
+void ApplyColorPreset(ReminderConfig& config, int presetId)
+{
+    switch (presetId)
+    {
+    case IDC_PRESET_GREEN:
+        config.gradientTop = RGB(60, 169, 94);
+        config.gradientBottom = RGB(18, 75, 42);
+        break;
+    case IDC_PRESET_BLUE:
+        config.gradientTop = RGB(74, 145, 226);
+        config.gradientBottom = RGB(27, 67, 120);
+        break;
+    case IDC_PRESET_WARM:
+        config.gradientTop = RGB(233, 146, 80);
+        config.gradientBottom = RGB(130, 70, 30);
+        break;
+    case IDC_PRESET_DARK:
+        config.gradientTop = RGB(96, 103, 112);
+        config.gradientBottom = RGB(35, 40, 47);
+        break;
+    default:
+        break;
+    }
+}
+
 void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
 {
     SetDlgItemInt(hwnd, IDC_INTERVAL_EDIT, config.intervalMinutes, FALSE);
@@ -735,23 +781,29 @@ void CreateSettingsControls(HWND hwnd)
     CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 206, 110, 28, hwnd, reinterpret_cast<HMENU>(IDC_BOTTOM_COLOR_BUTTON), g_app.instance, nullptr);
     CreateWindowW(L"STATIC", L"", previewStyle, 255, 206, 40, 28, hwnd, reinterpret_cast<HMENU>(IDC_BOTTOM_COLOR_PREVIEW), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 248, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 248, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 244, 70, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_GREEN), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 244, 70, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_BLUE), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 244, 55, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_WARM), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 244, 55, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_DARK), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 282, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(
         L"EDIT",
         L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
         20,
-        274,
+        308,
         370,
-        105,
+        95,
         hwnd,
         reinterpret_cast<HMENU>(IDC_MESSAGE_EDIT),
         g_app.instance,
         nullptr);
 
-    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 392, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_SAVE_BUTTON), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 392, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_CANCEL_BUTTON), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 392, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_TEST_BUTTON), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 418, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_SAVE_BUTTON), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 418, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_CANCEL_BUTTON), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 418, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_TEST_BUTTON), g_app.instance, nullptr);
 }
 
 bool ChooseConfigColor(HWND owner, COLORREF& color)
@@ -865,6 +917,16 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
             }
             return 0;
+        case IDC_PRESET_GREEN:
+        case IDC_PRESET_BLUE:
+        case IDC_PRESET_WARM:
+        case IDC_PRESET_DARK:
+            ApplyColorPreset(state->editingConfig, LOWORD(wParam));
+            SetDlgItemTextW(hwnd, IDC_TOP_COLOR_BUTTON, ColorToHex(state->editingConfig.gradientTop).c_str());
+            SetDlgItemTextW(hwnd, IDC_BOTTOM_COLOR_BUTTON, ColorToHex(state->editingConfig.gradientBottom).c_str());
+            InvalidateRect(GetDlgItem(hwnd, IDC_TOP_COLOR_PREVIEW), nullptr, TRUE);
+            InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
+            return 0;
         case IDC_SAVE_BUTTON:
         {
             ReminderConfig updated = state->editingConfig;
@@ -955,7 +1017,7 @@ void OpenSettingsWindow()
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         430,
-        520,
+        560,
         nullptr,
         nullptr,
         g_app.instance,

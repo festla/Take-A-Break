@@ -8,7 +8,9 @@ Windows tray reminder app that shows a full-screen overlay on all monitors.
 - Interval reminder from app start, every `N` minutes
 - Editable message text
 - Editable gradient top/bottom colors
+- Built-in recommended color presets (green, blue, warm, dark)
 - Editable animation total duration, fade count, and peak hold time
+- Last fade cycle no longer fades out; it transitions directly into final hold
 - After all fade cycles finish, overlay stays visible until any key press or mouse move
 
 ## Build
