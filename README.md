@@ -43,8 +43,8 @@ fade_cycles=3
 peak_hold_ms=350
 
 [code_red]
-flash_cycle_ms=120
-flash_count=12
+flash_cycle_ms=60
+flash_count=6
 
 [display]
 top_color=#3CA95E

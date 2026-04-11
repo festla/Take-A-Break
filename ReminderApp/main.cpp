@@ -80,8 +80,8 @@ struct ReminderConfig
     int animationDurationMs = 6000;
     int fadeCycles = 3;
     int peakHoldMs = 350;
-    int codeRedFlashCycleMs = 120;
-    int codeRedFlashCount = 12;
+    int codeRedFlashCycleMs = 60;
+    int codeRedFlashCount = 6;
     int fontSizePercent = 100;
     COLORREF gradientTop = RGB(60, 169, 94);
     COLORREF gradientBottom = RGB(18, 75, 42);
@@ -443,8 +443,8 @@ void WriteDefaultConfigFile(const std::wstring& path)
         L"peak_hold_ms=350\n"
         L"\n"
         L"[code_red]\n"
-        L"flash_cycle_ms=120\n"
-        L"flash_count=12\n"
+        L"flash_cycle_ms=60\n"
+        L"flash_count=6\n"
         L"\n"
         L"[display]\n"
         L"top_color=#3CA95E\n"
