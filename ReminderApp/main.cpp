@@ -1,3 +1,6 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -5,22 +8,30 @@
 #include <windowsx.h>
 #include "resource.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#pragma comment(lib, "Ws2_32.lib")
+#pragma comment(lib, "Iphlpapi.lib")
+
 namespace
 {
 constexpr wchar_t kMainWindowClass[] = L"ReminderAppMainWindow";
 constexpr wchar_t kOverlayWindowClass[] = L"ReminderAppOverlayWindow";
 constexpr wchar_t kSettingsWindowClass[] = L"ReminderAppSettingsWindow";
+constexpr wchar_t kBroadcastWindowClass[] = L"ReminderAppBroadcastWindow";
 
 constexpr UINT kTrayIconId = 1;
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT_PTR kScheduleTimerId = 1001;
+constexpr UINT_PTR kBroadcastPollTimerId = 1002;
 constexpr UINT_PTR kOverlayAnimationTimerId = 2001;
 constexpr UINT_PTR kDismissWaitTimerId = 2002;
 constexpr UINT kCheckIntervalMs = 1000;
@@ -28,6 +39,7 @@ constexpr UINT kCheckIntervalMs = 1000;
 constexpr UINT IDM_TRAY_SETTINGS = 40001;
 constexpr UINT IDM_TRAY_TEST = 40002;
 constexpr UINT IDM_TRAY_EXIT = 40003;
+constexpr UINT IDM_TRAY_SEND_CODE_RED = 40004;
 
 constexpr int IDC_INTERVAL_EDIT = 50001;
 constexpr int IDC_DURATION_EDIT = 50002;
@@ -45,6 +57,19 @@ constexpr int IDC_PRESET_GREEN = 50013;
 constexpr int IDC_PRESET_BLUE = 50014;
 constexpr int IDC_PRESET_WARM = 50015;
 constexpr int IDC_PRESET_DARK = 50016;
+constexpr int IDC_BROADCAST_BUTTON = 50017;
+constexpr int IDC_ADAPTER_MODE_COMBO = 50018;
+constexpr int IDC_ADAPTER_COMBO = 50019;
+constexpr int IDC_FONT_COMBO = 50020;
+constexpr int IDC_CODERED_FLASH_MS_EDIT = 50021;
+constexpr int IDC_CODERED_FLASH_COUNT_EDIT = 50022;
+
+constexpr u_short kBroadcastPort = 41041;
+constexpr int kBroadcastPollMs = 150;
+constexpr wchar_t kCodeRedMessage[] = L"Code Red";
+constexpr COLORREF kCodeRedTop = RGB(190, 20, 20);
+constexpr COLORREF kCodeRedBottom = RGB(80, 0, 0);
+constexpr char kCodeRedPacket[] = "REMINDERAPP_CODE_RED_V1";
 
 struct ReminderConfig
 {
@@ -52,9 +77,14 @@ struct ReminderConfig
     int animationDurationMs = 6000;
     int fadeCycles = 3;
     int peakHoldMs = 350;
+    int codeRedFlashCycleMs = 120;
+    int codeRedFlashCount = 12;
     COLORREF gradientTop = RGB(60, 169, 94);
     COLORREF gradientBottom = RGB(18, 75, 42);
+    std::wstring fontName = L"Microsoft YaHei";
     std::wstring message = L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904";
+    bool networkAutoSelect = true;
+    std::wstring manualAdapterId;
 };
 
 struct OverlayWindowData
@@ -62,6 +92,35 @@ struct OverlayWindowData
     std::wstring message;
     COLORREF gradientTop;
     COLORREF gradientBottom;
+    COLORREF textColor;
+    std::wstring fontName;
+};
+
+struct ReminderVisual
+{
+    std::wstring message;
+    COLORREF gradientTop = RGB(60, 169, 94);
+    COLORREF gradientBottom = RGB(18, 75, 42);
+    COLORREF textColor = RGB(255, 255, 255);
+    std::wstring fontName = L"Microsoft YaHei";
+};
+
+struct NetworkAdapterInfo
+{
+    std::wstring adapterId;
+    std::wstring friendlyName;
+    std::wstring description;
+    DWORD ifIndex = 0;
+    DWORD ifType = 0;
+    bool isUp = false;
+    bool isLoopback = false;
+    bool likelyVirtual = false;
+    bool hasGateway = false;
+    in_addr ip{};
+    in_addr mask{};
+    in_addr gateway{};
+    in_addr broadcast{};
+    int score = 0;
 };
 
 struct SettingsWindowState
@@ -74,6 +133,7 @@ struct AppState
     HINSTANCE instance = nullptr;
     HWND mainWindow = nullptr;
     HWND settingsWindow = nullptr;
+    HWND broadcastWindow = nullptr;
     HICON appIcon = nullptr;
     std::vector<HWND> overlays;
     ReminderConfig config;
@@ -86,8 +146,19 @@ struct AppState
     bool waitingDismissInput = false;
     POINT dismissStartCursor{};
     bool dismissStartKeyDown[256]{};
+    ReminderVisual activeVisual;
+    bool activeCodeRed = false;
+    SOCKET broadcastSocket = INVALID_SOCKET;
+    bool winsockReady = false;
+    sockaddr_in broadcastAddress{};
+    NetworkAdapterInfo selectedAdapter{};
+    bool hasSelectedAdapter = false;
+    std::vector<NetworkAdapterInfo> discoveredAdapters;
+    ULONGLONG lastCodeRedTick = 0;
     COLORREF customColors[16]{};
 } g_app;
+
+std::wstring ColorToHex(COLORREF color);
 
 std::wstring Trim(const std::wstring& value)
 {
@@ -135,6 +206,59 @@ std::string WideToUtf8(const std::wstring& text)
     std::string utf8(required, '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), utf8.data(), required, nullptr, nullptr);
     return utf8;
+}
+
+std::string SanitizeLogText(std::string text)
+{
+    for (char& ch : text)
+    {
+        if (ch == '\r' || ch == '\n')
+        {
+            ch = ' ';
+        }
+    }
+    return text;
+}
+
+std::string SockaddrToString(const sockaddr_in& addr)
+{
+    char ip[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, const_cast<in_addr*>(&addr.sin_addr), ip, sizeof(ip));
+    std::ostringstream os;
+    os << ip << ":" << ntohs(addr.sin_port);
+    return os.str();
+}
+
+void WriteLogLine(const std::string& message)
+{
+    (void)message;
+}
+
+void LogConfigSnapshot(const char* stage)
+{
+    std::ostringstream os;
+    os
+        << "CONFIG[" << stage << "] "
+        << "path=" << SanitizeLogText(WideToUtf8(g_app.configPath))
+        << " exists=" << (std::filesystem::exists(std::filesystem::path(g_app.configPath)) ? "1" : "0");
+    if (std::filesystem::exists(std::filesystem::path(g_app.configPath)))
+    {
+        os << " size=" << std::filesystem::file_size(std::filesystem::path(g_app.configPath));
+    }
+    os
+        << " interval_minutes=" << g_app.config.intervalMinutes
+        << " duration_ms=" << g_app.config.animationDurationMs
+        << " fade_cycles=" << g_app.config.fadeCycles
+        << " peak_hold_ms=" << g_app.config.peakHoldMs
+        << " code_red_flash_cycle_ms=" << g_app.config.codeRedFlashCycleMs
+        << " code_red_flash_count=" << g_app.config.codeRedFlashCount
+        << " adapter_mode=" << (g_app.config.networkAutoSelect ? "auto" : "manual")
+        << " adapter_id=" << SanitizeLogText(WideToUtf8(g_app.config.manualAdapterId))
+        << " top_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientTop)))
+        << " bottom_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientBottom)))
+        << " font=" << SanitizeLogText(WideToUtf8(g_app.config.fontName))
+        << " message=" << SanitizeLogText(WideToUtf8(g_app.config.message));
+    WriteLogLine(os.str());
 }
 
 std::wstring GetDirectoryFromPath(const std::wstring& path)
@@ -219,6 +343,57 @@ bool ParseColor(const std::wstring& value, COLORREF& color)
     return true;
 }
 
+const std::vector<std::wstring>& GetAvailableFonts()
+{
+    static const std::vector<std::wstring> fonts = {
+        L"Microsoft YaHei",
+        L"SimSun",
+        L"KaiTi",
+        L"Times New Roman",
+        L"Consolas"
+    };
+    return fonts;
+}
+
+bool IsSupportedFont(const std::wstring& fontName)
+{
+    const auto& fonts = GetAvailableFonts();
+    return std::find(fonts.begin(), fonts.end(), fontName) != fonts.end();
+}
+
+double RelativeLuminance(COLORREF color)
+{
+    auto toLinear = [](double channel)
+    {
+        const double c = channel / 255.0;
+        return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+
+    const double r = toLinear(static_cast<double>(GetRValue(color)));
+    const double g = toLinear(static_cast<double>(GetGValue(color)));
+    const double b = toLinear(static_cast<double>(GetBValue(color)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+double ContrastRatio(COLORREF a, COLORREF b)
+{
+    const double la = RelativeLuminance(a);
+    const double lb = RelativeLuminance(b);
+    const double lighter = std::max(la, lb);
+    const double darker = std::min(la, lb);
+    return (lighter + 0.05) / (darker + 0.05);
+}
+
+COLORREF PickReadableTextColor(COLORREF top, COLORREF bottom)
+{
+    const COLORREF white = RGB(255, 255, 255);
+    const COLORREF black = RGB(0, 0, 0);
+
+    const double whiteMin = std::min(ContrastRatio(white, top), ContrastRatio(white, bottom));
+    const double blackMin = std::min(ContrastRatio(black, top), ContrastRatio(black, bottom));
+    return (blackMin > whiteMin) ? black : white;
+}
+
 void WriteDefaultConfigFile(const std::wstring& path)
 {
     const char utf8Bom[] = { char(0xEF), char(0xBB), char(0xBF) };
@@ -231,10 +406,19 @@ void WriteDefaultConfigFile(const std::wstring& path)
         L"fade_cycles=3\n"
         L"peak_hold_ms=350\n"
         L"\n"
+        L"[code_red]\n"
+        L"flash_cycle_ms=120\n"
+        L"flash_count=12\n"
+        L"\n"
         L"[display]\n"
         L"top_color=#3CA95E\n"
         L"bottom_color=#124B2A\n"
-        L"message=\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904\n";
+        L"font_name=Microsoft YaHei\n"
+        L"message=\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904\n"
+        L"\n"
+        L"[network]\n"
+        L"adapter_mode=auto\n"
+        L"adapter_id=\n";
 
     std::ofstream file(std::filesystem::path(path), std::ios::binary);
     file.write(utf8Bom, sizeof(utf8Bom));
@@ -313,6 +497,14 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
             {
                 config.peakHoldMs = std::stoi(value);
             }
+            else if (section == L"code_red" && key == L"flash_cycle_ms")
+            {
+                config.codeRedFlashCycleMs = std::stoi(value);
+            }
+            else if (section == L"code_red" && key == L"flash_count")
+            {
+                config.codeRedFlashCount = std::stoi(value);
+            }
             else if (section == L"display" && key == L"message")
             {
                 config.message = UnescapeMessage(value);
@@ -325,6 +517,19 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
             {
                 ParseColor(value, config.gradientBottom);
             }
+            else if (section == L"display" && key == L"font_name")
+            {
+                config.fontName = value;
+            }
+            else if (section == L"network" && key == L"adapter_mode")
+            {
+                const std::wstring mode = Trim(value);
+                config.networkAutoSelect = !(mode == L"manual");
+            }
+            else if (section == L"network" && key == L"adapter_id")
+            {
+                config.manualAdapterId = value;
+            }
         }
         catch (...)
         {
@@ -335,6 +540,12 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
     config.animationDurationMs = std::clamp(config.animationDurationMs, 1000, 60000);
     config.fadeCycles = std::clamp(config.fadeCycles, 1, 20);
     config.peakHoldMs = std::clamp(config.peakHoldMs, 0, 5000);
+    config.codeRedFlashCycleMs = std::clamp(config.codeRedFlashCycleMs, 60, 2000);
+    config.codeRedFlashCount = std::clamp(config.codeRedFlashCount, 1, 100);
+    if (!IsSupportedFont(config.fontName))
+    {
+        config.fontName = L"Microsoft YaHei";
+    }
     if (config.message.empty())
     {
         config.message = L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b";
@@ -354,10 +565,17 @@ void SaveConfigFile(const std::wstring& path, const ReminderConfig& config)
         << L"duration_ms=" << config.animationDurationMs << L"\n"
         << L"fade_cycles=" << config.fadeCycles << L"\n"
         << L"peak_hold_ms=" << config.peakHoldMs << L"\n\n"
+        << L"[code_red]\n"
+        << L"flash_cycle_ms=" << config.codeRedFlashCycleMs << L"\n"
+        << L"flash_count=" << config.codeRedFlashCount << L"\n\n"
         << L"[display]\n"
         << L"top_color=" << ColorToHex(config.gradientTop) << L"\n"
         << L"bottom_color=" << ColorToHex(config.gradientBottom) << L"\n"
-        << L"message=" << EscapeMessage(config.message) << L"\n";
+        << L"font_name=" << config.fontName << L"\n"
+        << L"message=" << EscapeMessage(config.message) << L"\n\n"
+        << L"[network]\n"
+        << L"adapter_mode=" << (config.networkAutoSelect ? L"auto" : L"manual") << L"\n"
+        << L"adapter_id=" << config.manualAdapterId << L"\n";
 
     std::ofstream file(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
     file.write(utf8Bom, sizeof(utf8Bom));
@@ -374,14 +592,569 @@ void ResetScheduleAnchor()
 void LoadConfig()
 {
     g_app.config = LoadConfigFile(g_app.configPath);
+    LogConfigSnapshot("load");
 }
 
 void SaveCurrentConfig()
 {
     SaveConfigFile(g_app.configPath, g_app.config);
+    LogConfigSnapshot("save");
 }
 
 void DestroyOverlayWindows();
+bool ShowReminderNow(bool codeRedMode);
+
+bool ShouldTriggerCodeRedNow()
+{
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_app.lastCodeRedTick < 1000)
+    {
+        std::ostringstream os;
+        os << "FILTER code_red_dedup blocked elapsed_ms=" << (now - g_app.lastCodeRedTick);
+        WriteLogLine(os.str());
+        return false;
+    }
+    g_app.lastCodeRedTick = now;
+    return true;
+}
+
+bool TriggerCodeRed(const char* sourceTag)
+{
+    if (!ShouldTriggerCodeRedNow())
+    {
+        std::ostringstream os;
+        os << "TRIGGER source=" << sourceTag << " result=blocked_dedup";
+        WriteLogLine(os.str());
+        return false;
+    }
+
+    const bool shown = ShowReminderNow(true);
+    std::ostringstream os;
+    os << "TRIGGER source=" << sourceTag << " popup=" << (shown ? "shown" : "failed");
+    WriteLogLine(os.str());
+    return shown;
+}
+
+std::string InAddrToString(in_addr addr)
+{
+    char ip[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &addr, ip, sizeof(ip));
+    return ip;
+}
+
+in_addr PrefixToMask(ULONG prefixLength)
+{
+    in_addr mask{};
+    if (prefixLength == 0)
+    {
+        mask.s_addr = 0;
+        return mask;
+    }
+
+    if (prefixLength >= 32)
+    {
+        mask.s_addr = 0xFFFFFFFF;
+        return mask;
+    }
+
+    const uint32_t hostMask = 0xFFFFFFFFu << (32 - prefixLength);
+    mask.s_addr = htonl(hostMask);
+    return mask;
+}
+
+std::wstring ToLowerWide(std::wstring value)
+{
+    for (wchar_t& ch : value)
+    {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return value;
+}
+
+bool HasVirtualKeyword(const std::wstring& textLower)
+{
+    static const wchar_t* keywords[] = {
+        L"vpn", L"tap", L"tun", L"hyper-v", L"hyperv", L"vmware", L"virtualbox", L"vethernet", L"host-only", L"host only"
+    };
+
+    for (const wchar_t* keyword : keywords)
+    {
+        if (textLower.find(keyword) != std::wstring::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring AdapterIdToWide(const char* adapterId)
+{
+    if (!adapterId)
+    {
+        return L"";
+    }
+
+    const int required = MultiByteToWideChar(CP_ACP, 0, adapterId, -1, nullptr, 0);
+    if (required <= 1)
+    {
+        return L"";
+    }
+
+    std::wstring wide(static_cast<size_t>(required - 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, adapterId, -1, wide.data(), required);
+    return wide;
+}
+
+DWORD GetDefaultRouteIfIndex()
+{
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    InetPtonA(AF_INET, "8.8.8.8", &dest.sin_addr);
+    DWORD ifIndex = 0;
+    if (GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&dest), &ifIndex) != NO_ERROR)
+    {
+        return 0;
+    }
+    return ifIndex;
+}
+
+std::vector<NetworkAdapterInfo> EnumerateLanAdapters(DWORD defaultIfIndex)
+{
+    std::vector<NetworkAdapterInfo> adaptersOut;
+
+    ULONG size = 0;
+    GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS, nullptr, nullptr, &size);
+    std::vector<unsigned char> buffer(size);
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS, nullptr, adapters, &size) != NO_ERROR)
+    {
+        return adaptersOut;
+    }
+
+    for (auto* adapter = adapters; adapter; adapter = adapter->Next)
+    {
+        NetworkAdapterInfo info{};
+        info.adapterId = AdapterIdToWide(adapter->AdapterName);
+        info.friendlyName = adapter->FriendlyName ? adapter->FriendlyName : L"";
+        info.description = adapter->Description ? adapter->Description : L"";
+        info.ifIndex = adapter->IfIndex;
+        info.ifType = adapter->IfType;
+        info.isUp = (adapter->OperStatus == IfOperStatusUp);
+        info.isLoopback = (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK);
+
+        const std::wstring lowerCombined = ToLowerWide(info.friendlyName + L" " + info.description + L" " + info.adapterId);
+        info.likelyVirtual = HasVirtualKeyword(lowerCombined);
+
+        bool foundIpv4 = false;
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next)
+        {
+            if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET)
+            {
+                continue;
+            }
+
+            auto* ipv4 = reinterpret_cast<sockaddr_in*>(unicast->Address.lpSockaddr);
+            info.ip = ipv4->sin_addr;
+            info.mask = PrefixToMask(unicast->OnLinkPrefixLength);
+            info.broadcast.s_addr = info.ip.s_addr | ~info.mask.s_addr;
+            foundIpv4 = true;
+            break;
+        }
+        if (!foundIpv4)
+        {
+            continue;
+        }
+
+        for (auto* gateway = adapter->FirstGatewayAddress; gateway; gateway = gateway->Next)
+        {
+            if (!gateway->Address.lpSockaddr || gateway->Address.lpSockaddr->sa_family != AF_INET)
+            {
+                continue;
+            }
+
+            auto* gw = reinterpret_cast<sockaddr_in*>(gateway->Address.lpSockaddr);
+            info.gateway = gw->sin_addr;
+            info.hasGateway = true;
+            break;
+        }
+
+        info.score = 0;
+        info.score += info.isUp ? 100 : -100;
+        info.score += (info.ifIndex == defaultIfIndex && defaultIfIndex != 0) ? 80 : 0;
+        info.score += info.hasGateway ? 30 : -20;
+        info.score += (info.ifType == IF_TYPE_ETHERNET_CSMACD || info.ifType == IF_TYPE_IEEE80211) ? 40 : 0;
+        info.score += info.isLoopback ? -300 : 0;
+        info.score += info.likelyVirtual ? -120 : 0;
+
+        if (lowerCombined.find(L"wlan") != std::wstring::npos ||
+            lowerCombined.find(L"wi-fi") != std::wstring::npos ||
+            lowerCombined.find(L"wifi") != std::wstring::npos ||
+            lowerCombined.find(L"ethernet") != std::wstring::npos)
+        {
+            info.score += 20;
+        }
+
+        adaptersOut.push_back(info);
+    }
+
+    return adaptersOut;
+}
+
+bool ConfigureBroadcastAdapterSelection()
+{
+    g_app.hasSelectedAdapter = false;
+    g_app.discoveredAdapters.clear();
+
+    const DWORD defaultIfIndex = GetDefaultRouteIfIndex();
+    g_app.discoveredAdapters = EnumerateLanAdapters(defaultIfIndex);
+    if (g_app.discoveredAdapters.empty())
+    {
+        g_app.broadcastAddress = {};
+        g_app.broadcastAddress.sin_family = AF_INET;
+        g_app.broadcastAddress.sin_port = htons(kBroadcastPort);
+        g_app.broadcastAddress.sin_addr.s_addr = INADDR_BROADCAST;
+        WriteLogLine("ADAPTER none_found fallback=255.255.255.255");
+        return false;
+    }
+
+    auto logCandidate = [&](const NetworkAdapterInfo& candidate)
+    {
+        std::ostringstream os;
+        os
+            << "ADAPTER candidate"
+            << " id=" << SanitizeLogText(WideToUtf8(candidate.adapterId))
+            << " name=" << SanitizeLogText(WideToUtf8(candidate.friendlyName))
+            << " ifindex=" << candidate.ifIndex
+            << " up=" << (candidate.isUp ? "1" : "0")
+            << " loopback=" << (candidate.isLoopback ? "1" : "0")
+            << " virtual=" << (candidate.likelyVirtual ? "1" : "0")
+            << " ip=" << InAddrToString(candidate.ip)
+            << " mask=" << InAddrToString(candidate.mask)
+            << " gateway=" << (candidate.hasGateway ? InAddrToString(candidate.gateway) : "none")
+            << " broadcast=" << InAddrToString(candidate.broadcast)
+            << " score=" << candidate.score;
+        WriteLogLine(os.str());
+    };
+
+    for (const auto& candidate : g_app.discoveredAdapters)
+    {
+        logCandidate(candidate);
+    }
+
+    std::vector<const NetworkAdapterInfo*> candidatePtrs;
+    candidatePtrs.reserve(g_app.discoveredAdapters.size());
+    for (const auto& adapter : g_app.discoveredAdapters)
+    {
+        candidatePtrs.push_back(&adapter);
+    }
+
+    const NetworkAdapterInfo* selected = nullptr;
+    if (!g_app.config.networkAutoSelect && !g_app.config.manualAdapterId.empty())
+    {
+        for (const auto* candidate : candidatePtrs)
+        {
+            if (candidate->adapterId == g_app.config.manualAdapterId)
+            {
+                selected = candidate;
+                break;
+            }
+        }
+        if (!selected)
+        {
+            WriteLogLine("ADAPTER manual_selection_not_found fallback=auto");
+        }
+    }
+
+    if (!selected)
+    {
+        auto pickHighest = [&](bool allowVirtual, bool allowLoopback) -> const NetworkAdapterInfo*
+        {
+            const NetworkAdapterInfo* best = nullptr;
+            for (const auto* candidate : candidatePtrs)
+            {
+                if (!allowLoopback && candidate->isLoopback)
+                {
+                    continue;
+                }
+                if (!allowVirtual && candidate->likelyVirtual)
+                {
+                    continue;
+                }
+                if (!best || candidate->score > best->score)
+                {
+                    best = candidate;
+                }
+            }
+            return best;
+        };
+
+        selected = pickHighest(false, false);
+        if (!selected) selected = pickHighest(true, false);
+        if (!selected) selected = pickHighest(true, true);
+    }
+
+    if (!selected)
+    {
+        g_app.broadcastAddress = {};
+        g_app.broadcastAddress.sin_family = AF_INET;
+        g_app.broadcastAddress.sin_port = htons(kBroadcastPort);
+        g_app.broadcastAddress.sin_addr.s_addr = INADDR_BROADCAST;
+        WriteLogLine("ADAPTER selection_failed fallback=255.255.255.255");
+        return false;
+    }
+
+    g_app.selectedAdapter = *selected;
+    g_app.hasSelectedAdapter = true;
+    g_app.broadcastAddress = {};
+    g_app.broadcastAddress.sin_family = AF_INET;
+    g_app.broadcastAddress.sin_port = htons(kBroadcastPort);
+    g_app.broadcastAddress.sin_addr = selected->broadcast;
+
+    std::ostringstream selectedLog;
+    selectedLog
+        << "ADAPTER selected mode=" << (g_app.config.networkAutoSelect ? "auto" : "manual")
+        << " id=" << SanitizeLogText(WideToUtf8(selected->adapterId))
+        << " name=" << SanitizeLogText(WideToUtf8(selected->friendlyName))
+        << " ipv4=" << InAddrToString(selected->ip)
+        << " mask=" << InAddrToString(selected->mask)
+        << " gateway=" << (selected->hasGateway ? InAddrToString(selected->gateway) : "none")
+        << " broadcast=" << InAddrToString(selected->broadcast);
+    WriteLogLine(selectedLog.str());
+    return true;
+}
+
+void RefreshDiscoveredAdaptersForUi()
+{
+    const DWORD defaultIfIndex = GetDefaultRouteIfIndex();
+    g_app.discoveredAdapters = EnumerateLanAdapters(defaultIfIndex);
+    std::sort(
+        g_app.discoveredAdapters.begin(),
+        g_app.discoveredAdapters.end(),
+        [](const NetworkAdapterInfo& lhs, const NetworkAdapterInfo& rhs)
+        {
+            return lhs.score > rhs.score;
+        });
+}
+
+bool InitBroadcastSocket()
+{
+    ConfigureBroadcastAdapterSelection();
+
+    WSADATA wsaData{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+    {
+        return false;
+    }
+    g_app.winsockReady = true;
+
+    g_app.broadcastSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_app.broadcastSocket == INVALID_SOCKET)
+    {
+        return false;
+    }
+
+    BOOL allowBroadcast = TRUE;
+    setsockopt(g_app.broadcastSocket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&allowBroadcast), sizeof(allowBroadcast));
+
+    u_long nonBlocking = 1;
+    ioctlsocket(g_app.broadcastSocket, FIONBIO, &nonBlocking);
+
+    sockaddr_in bindAddress{};
+    bindAddress.sin_family = AF_INET;
+    bindAddress.sin_port = htons(kBroadcastPort);
+    bindAddress.sin_addr.s_addr = INADDR_ANY;
+    if (bind(g_app.broadcastSocket, reinterpret_cast<sockaddr*>(&bindAddress), sizeof(bindAddress)) == SOCKET_ERROR)
+    {
+        std::ostringstream os;
+        os << "SOCKET bind_failed error=" << WSAGetLastError();
+        WriteLogLine(os.str());
+        return false;
+    }
+
+    std::ostringstream initLog;
+    initLog << "SOCKET broadcast_initialized local_bind=0.0.0.0:41041 destination=" << SockaddrToString(g_app.broadcastAddress);
+    WriteLogLine(initLog.str());
+    return true;
+}
+
+void CloseBroadcastSocket()
+{
+    if (g_app.broadcastSocket != INVALID_SOCKET)
+    {
+        closesocket(g_app.broadcastSocket);
+        g_app.broadcastSocket = INVALID_SOCKET;
+    }
+    if (g_app.winsockReady)
+    {
+        WSACleanup();
+        g_app.winsockReady = false;
+    }
+}
+
+void ReinitializeBroadcastSocket()
+{
+    CloseBroadcastSocket();
+    if (!InitBroadcastSocket())
+    {
+        WriteLogLine("SOCKET reinit_failed");
+    }
+}
+
+void SendCodeRedBroadcast()
+{
+    if (g_app.broadcastSocket == INVALID_SOCKET)
+    {
+        WriteLogLine("SEND skipped socket_invalid");
+        return;
+    }
+
+    sockaddr_in local{};
+    int localLen = sizeof(local);
+    if (getsockname(g_app.broadcastSocket, reinterpret_cast<sockaddr*>(&local), &localLen) == 0)
+    {
+        std::ostringstream localLog;
+        localLog << "SEND local_endpoint=" << SockaddrToString(local);
+        WriteLogLine(localLog.str());
+    }
+
+    std::ostringstream preLog;
+    preLog
+        << "SEND destination=" << SockaddrToString(g_app.broadcastAddress)
+        << " payload=" << kCodeRedPacket;
+    WriteLogLine(preLog.str());
+
+    const int sent = sendto(
+        g_app.broadcastSocket,
+        kCodeRedPacket,
+        static_cast<int>(strlen(kCodeRedPacket)),
+        0,
+        reinterpret_cast<const sockaddr*>(&g_app.broadcastAddress),
+        sizeof(g_app.broadcastAddress));
+
+    if (sent == SOCKET_ERROR)
+    {
+        std::ostringstream failLog;
+        failLog << "SEND failed error=" << WSAGetLastError();
+        WriteLogLine(failLog.str());
+        return;
+    }
+
+    std::ostringstream okLog;
+    okLog << "SEND ok bytes=" << sent;
+    WriteLogLine(okLog.str());
+}
+
+void PollCodeRedBroadcast()
+{
+    if (g_app.broadcastSocket == INVALID_SOCKET)
+    {
+        return;
+    }
+
+    char buffer[128]{};
+    for (;;)
+    {
+        sockaddr_in from{};
+        int fromLen = sizeof(from);
+        const int received = recvfrom(g_app.broadcastSocket, buffer, sizeof(buffer) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (received == SOCKET_ERROR)
+        {
+            if (WSAGetLastError() == WSAEWOULDBLOCK)
+            {
+                break;
+            }
+            std::ostringstream os;
+            os << "RECV socket_error=" << WSAGetLastError();
+            WriteLogLine(os.str());
+            return;
+        }
+
+        buffer[received] = '\0';
+        const bool parsed = strcmp(buffer, kCodeRedPacket) == 0;
+        std::ostringstream recvLog;
+        recvLog
+            << "RECV from=" << SockaddrToString(from)
+            << " bytes=" << received
+            << " payload=" << SanitizeLogText(buffer)
+            << " parsed=" << (parsed ? "1" : "0");
+        WriteLogLine(recvLog.str());
+
+        if (parsed)
+        {
+            TriggerCodeRed("network_recv");
+        }
+    }
+}
+
+LRESULT CALLBACK BroadcastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+        CreateWindowW(
+            L"BUTTON",
+            L"Code Red",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0,
+            0,
+            90,
+            30,
+            hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BROADCAST_BUTTON)),
+            g_app.instance,
+            nullptr);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_BROADCAST_BUTTON)
+        {
+            TriggerCodeRed("desktop_button");
+            SendCodeRedBroadcast();
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void RepositionBroadcastWindow()
+{
+    if (!g_app.broadcastWindow || !IsWindow(g_app.broadcastWindow))
+    {
+        return;
+    }
+
+    RECT workArea{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    const int width = 90;
+    const int height = 30;
+    const int x = workArea.right - width - 12;
+    const int y = workArea.bottom - height - 12;
+    SetWindowPos(g_app.broadcastWindow, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+}
+
+void CreateBroadcastWindow()
+{
+    g_app.broadcastWindow = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        kBroadcastWindowClass,
+        L"CodeRedWidget",
+        WS_POPUP,
+        0,
+        0,
+        90,
+        30,
+        nullptr,
+        nullptr,
+        g_app.instance,
+        nullptr);
+
+    if (g_app.broadcastWindow)
+    {
+        RepositionBroadcastWindow();
+    }
+}
 
 void RemoveTrayIcon()
 {
@@ -498,14 +1271,15 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GradientFill(hdc, vertices, 2, &gradientRect, 1, GRADIENT_FILL_RECT_V);
 
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(255, 248, 240));
+        const COLORREF textColor = data ? data->textColor : PickReadableTextColor(topColor, bottomColor);
+        SetTextColor(hdc, textColor);
 
         const int height = rect.bottom - rect.top;
         const int fontSize = std::max(44, height / 10);
         HFONT font = CreateFontW(
             fontSize, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-            VARIABLE_PITCH, L"Microsoft YaHei UI");
+            VARIABLE_PITCH, (data && !data->fontName.empty()) ? data->fontName.c_str() : g_app.config.fontName.c_str());
         HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, font));
 
         const std::wstring message = data ? data->message : L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b";
@@ -546,7 +1320,12 @@ BOOL CALLBACK CreateOverlayForMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM)
     }
 
     RECT rect = info.rcMonitor;
-    auto* data = new OverlayWindowData{ g_app.config.message, g_app.config.gradientTop, g_app.config.gradientBottom };
+    auto* data = new OverlayWindowData{
+        g_app.activeVisual.message,
+        g_app.activeVisual.gradientTop,
+        g_app.activeVisual.gradientBottom,
+        g_app.activeVisual.textColor,
+        g_app.activeVisual.fontName };
 
     HWND overlay = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -575,16 +1354,36 @@ BOOL CALLBACK CreateOverlayForMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM)
     return TRUE;
 }
 
-void ShowReminderNow()
+bool ShowReminderNow(bool codeRedMode)
 {
+    g_app.activeCodeRed = codeRedMode;
+    if (codeRedMode)
+    {
+        g_app.activeVisual.message = kCodeRedMessage;
+        g_app.activeVisual.gradientTop = kCodeRedTop;
+        g_app.activeVisual.gradientBottom = kCodeRedBottom;
+        g_app.activeVisual.fontName = g_app.config.fontName;
+        g_app.activeVisual.textColor = PickReadableTextColor(kCodeRedTop, kCodeRedBottom);
+    }
+    else
+    {
+        g_app.activeVisual.message = g_app.config.message;
+        g_app.activeVisual.gradientTop = g_app.config.gradientTop;
+        g_app.activeVisual.gradientBottom = g_app.config.gradientBottom;
+        g_app.activeVisual.fontName = g_app.config.fontName;
+        g_app.activeVisual.textColor = PickReadableTextColor(g_app.config.gradientTop, g_app.config.gradientBottom);
+    }
+
+    std::ostringstream visualLog;
+    visualLog
+        << "VISUAL mode=" << (codeRedMode ? "code_red" : "normal")
+        << " text_color=" << WideToUtf8(ColorToHex(g_app.activeVisual.textColor))
+        << " font=" << SanitizeLogText(WideToUtf8(g_app.activeVisual.fontName));
+    WriteLogLine(visualLog.str());
+
     if (g_app.isShowingReminder)
     {
-        g_app.waitingDismissInput = false;
-        KillTimer(g_app.mainWindow, kDismissWaitTimerId);
-        SetTimer(g_app.mainWindow, kOverlayAnimationTimerId, 16, nullptr);
-        UpdateOverlayAlpha(40);
-        g_app.animationStartTick = GetTickCount();
-        return;
+        DestroyOverlayWindows();
     }
 
     g_app.overlays.clear();
@@ -592,13 +1391,14 @@ void ShowReminderNow()
     if (g_app.overlays.empty())
     {
         MessageBoxW(g_app.mainWindow, L"\u672a\u627e\u5230\u53ef\u7528\u663e\u793a\u5668\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
 
     g_app.isShowingReminder = true;
     g_app.waitingDismissInput = false;
     g_app.animationStartTick = GetTickCount();
     SetTimer(g_app.mainWindow, kOverlayAnimationTimerId, 16, nullptr);
+    return true;
 }
 
 void HandleScheduleTick()
@@ -622,11 +1422,31 @@ void HandleScheduleTick()
     }
 
     g_app.lastTriggeredSlot = slot;
-    ShowReminderNow();
+    ShowReminderNow(false);
 }
 
 void UpdateAnimation()
 {
+    if (g_app.activeCodeRed)
+    {
+        const int flashCycle = std::max(g_app.config.codeRedFlashCycleMs, 60);
+        const int flashCount = std::max(g_app.config.codeRedFlashCount, 1);
+        const int totalDuration = flashCycle * flashCount;
+
+        const DWORD elapsed = GetTickCount() - g_app.animationStartTick;
+        if (elapsed >= static_cast<DWORD>(totalDuration))
+        {
+            BeginDismissWait();
+            return;
+        }
+
+        const DWORD cycleElapsed = elapsed % static_cast<DWORD>(flashCycle);
+        const DWORD onDuration = static_cast<DWORD>(std::max(20, flashCycle / 2));
+        const BYTE alpha = (cycleElapsed < onDuration) ? 255 : 35;
+        UpdateOverlayAlpha(alpha);
+        return;
+    }
+
     const int totalDuration = std::max(g_app.config.animationDurationMs, 1000);
     const int cycleCount = std::max(g_app.config.fadeCycles, 1);
     const int cycleDuration = std::max(totalDuration / cycleCount, 250);
@@ -696,6 +1516,7 @@ void ShowTrayMenu()
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, L"\u6253\u5f00\u8bbe\u7f6e");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_TEST, L"\u7acb\u5373\u6d4b\u8bd5\u63d0\u9192");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_SEND_CODE_RED, L"\u53d1\u9001 Code Red \u5e7f\u64ad");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"\u9000\u51fa");
 
@@ -741,17 +1562,97 @@ void ApplyColorPreset(ReminderConfig& config, int presetId)
     }
 }
 
+std::wstring BuildAdapterDisplayText(const NetworkAdapterInfo& adapter)
+{
+    std::wostringstream text;
+    text << adapter.friendlyName << L" (" << Utf8ToWide(InAddrToString(adapter.ip)) << L")";
+    return text.str();
+}
+
+void PopulateAdapterControls(HWND hwnd, const ReminderConfig& config)
+{
+    HWND modeCombo = GetDlgItem(hwnd, IDC_ADAPTER_MODE_COMBO);
+    HWND adapterCombo = GetDlgItem(hwnd, IDC_ADAPTER_COMBO);
+    if (!modeCombo || !adapterCombo)
+    {
+        return;
+    }
+
+    SendMessageW(modeCombo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u81ea\u52a8\uff08\u63a8\u8350\uff09"));
+    SendMessageW(modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u624b\u52a8\u6307\u5b9a"));
+    SendMessageW(modeCombo, CB_SETCURSEL, config.networkAutoSelect ? 0 : 1, 0);
+
+    SendMessageW(adapterCombo, CB_RESETCONTENT, 0, 0);
+    int selectedIndex = -1;
+    for (size_t i = 0; i < g_app.discoveredAdapters.size(); ++i)
+    {
+        const std::wstring display = BuildAdapterDisplayText(g_app.discoveredAdapters[i]);
+        const LRESULT itemIndex = SendMessageW(adapterCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(display.c_str()));
+        SendMessageW(adapterCombo, CB_SETITEMDATA, itemIndex, static_cast<LPARAM>(i));
+        if (!config.manualAdapterId.empty() && g_app.discoveredAdapters[i].adapterId == config.manualAdapterId)
+        {
+            selectedIndex = static_cast<int>(itemIndex);
+        }
+    }
+
+    if (selectedIndex < 0 && SendMessageW(adapterCombo, CB_GETCOUNT, 0, 0) > 0)
+    {
+        selectedIndex = 0;
+    }
+    if (selectedIndex >= 0)
+    {
+        SendMessageW(adapterCombo, CB_SETCURSEL, selectedIndex, 0);
+    }
+
+    EnableWindow(adapterCombo, !config.networkAutoSelect);
+}
+
+void PopulateFontControl(HWND hwnd, const ReminderConfig& config)
+{
+    HWND fontCombo = GetDlgItem(hwnd, IDC_FONT_COMBO);
+    if (!fontCombo)
+    {
+        return;
+    }
+
+    SendMessageW(fontCombo, CB_RESETCONTENT, 0, 0);
+    const auto& fonts = GetAvailableFonts();
+    int selected = -1;
+    for (size_t i = 0; i < fonts.size(); ++i)
+    {
+        const LRESULT index = SendMessageW(fontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(fonts[i].c_str()));
+        if (fonts[i] == config.fontName)
+        {
+            selected = static_cast<int>(index);
+        }
+    }
+
+    if (selected < 0 && SendMessageW(fontCombo, CB_GETCOUNT, 0, 0) > 0)
+    {
+        selected = 0;
+    }
+    if (selected >= 0)
+    {
+        SendMessageW(fontCombo, CB_SETCURSEL, selected, 0);
+    }
+}
+
 void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
 {
     SetDlgItemInt(hwnd, IDC_INTERVAL_EDIT, config.intervalMinutes, FALSE);
     SetDlgItemInt(hwnd, IDC_DURATION_EDIT, config.animationDurationMs, FALSE);
     SetDlgItemInt(hwnd, IDC_CYCLES_EDIT, config.fadeCycles, FALSE);
     SetDlgItemInt(hwnd, IDC_HOLD_EDIT, config.peakHoldMs, FALSE);
+    SetDlgItemInt(hwnd, IDC_CODERED_FLASH_MS_EDIT, config.codeRedFlashCycleMs, FALSE);
+    SetDlgItemInt(hwnd, IDC_CODERED_FLASH_COUNT_EDIT, config.codeRedFlashCount, FALSE);
     SetDlgItemTextW(hwnd, IDC_MESSAGE_EDIT, config.message.c_str());
     SetDlgItemTextW(hwnd, IDC_TOP_COLOR_BUTTON, ColorToHex(config.gradientTop).c_str());
     SetDlgItemTextW(hwnd, IDC_BOTTOM_COLOR_BUTTON, ColorToHex(config.gradientBottom).c_str());
     InvalidateRect(GetDlgItem(hwnd, IDC_TOP_COLOR_PREVIEW), nullptr, TRUE);
     InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
+    PopulateFontControl(hwnd, config);
+    PopulateAdapterControls(hwnd, config);
 }
 
 void CreateSettingsControls(HWND hwnd)
@@ -760,50 +1661,66 @@ void CreateSettingsControls(HWND hwnd)
     constexpr DWORD editStyle = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL;
     constexpr DWORD buttonStyle = WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON;
     constexpr DWORD previewStyle = WS_CHILD | WS_VISIBLE | SS_OWNERDRAW;
+    constexpr DWORD comboStyle = WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST | WS_VSCROLL;
 
     CreateWindowW(L"STATIC", L"\u63d0\u9192\u95f4\u9694\uff08\u5206\u949f\uff0c\u4ece\u542f\u52a8\u540e\u5f00\u59cb\uff09", labelStyle, 20, 20, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 18, 120, 24, hwnd, reinterpret_cast<HMENU>(IDC_INTERVAL_EDIT), g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 18, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INTERVAL_EDIT)), g_app.instance, nullptr);
 
     CreateWindowW(L"STATIC", L"\u6e10\u53d8\u603b\u65f6\u95f4\uff08\u6beb\u79d2\uff09", labelStyle, 20, 58, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 56, 120, 24, hwnd, reinterpret_cast<HMENU>(IDC_DURATION_EDIT), g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 56, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DURATION_EDIT)), g_app.instance, nullptr);
 
     CreateWindowW(L"STATIC", L"\u6e10\u53d8\u6b21\u6570", labelStyle, 20, 96, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 94, 120, 24, hwnd, reinterpret_cast<HMENU>(IDC_CYCLES_EDIT), g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 94, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CYCLES_EDIT)), g_app.instance, nullptr);
 
     CreateWindowW(L"STATIC", L"\u5cf0\u503c\u6301\u7eed\u65f6\u95f4\uff08\u6beb\u79d2\uff09", labelStyle, 20, 134, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 132, 120, 24, hwnd, reinterpret_cast<HMENU>(IDC_HOLD_EDIT), g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 132, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HOLD_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 172, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 168, 110, 28, hwnd, reinterpret_cast<HMENU>(IDC_TOP_COLOR_BUTTON), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 168, 40, 28, hwnd, reinterpret_cast<HMENU>(IDC_TOP_COLOR_PREVIEW), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5b57\u4f53", labelStyle, 20, 172, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 168, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 210, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 206, 110, 28, hwnd, reinterpret_cast<HMENU>(IDC_BOTTOM_COLOR_BUTTON), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 206, 40, 28, hwnd, reinterpret_cast<HMENU>(IDC_BOTTOM_COLOR_PREVIEW), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u5468\u671f\uff08\u6beb\u79d2\uff09", labelStyle, 20, 210, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 206, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_MS_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 248, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 244, 70, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_GREEN), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 244, 70, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_BLUE), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 244, 55, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_WARM), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 244, 55, 28, hwnd, reinterpret_cast<HMENU>(IDC_PRESET_DARK), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u6b21\u6570", labelStyle, 20, 248, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 244, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_COUNT_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 282, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 286, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 282, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 324, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 320, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 362, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 358, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 358, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 400, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 396, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 396, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 438, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 434, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 434, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 434, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 434, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 472, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(
         L"EDIT",
         L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
         20,
-        308,
+        498,
         370,
         95,
         hwnd,
-        reinterpret_cast<HMENU>(IDC_MESSAGE_EDIT),
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MESSAGE_EDIT)),
         g_app.instance,
         nullptr);
 
-    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 418, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_SAVE_BUTTON), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 418, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_CANCEL_BUTTON), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 418, 90, 32, hwnd, reinterpret_cast<HMENU>(IDC_TEST_BUTTON), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 606, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 606, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 606, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
 }
 
 bool ChooseConfigColor(HWND owner, COLORREF& color)
@@ -854,6 +1771,20 @@ bool ReadSettingsFromControls(HWND hwnd, ReminderConfig& config)
         return false;
     }
 
+    const UINT codeRedFlashMs = GetDlgItemInt(hwnd, IDC_CODERED_FLASH_MS_EDIT, &translated, FALSE);
+    if (!translated || codeRedFlashMs < 60 || codeRedFlashMs > 2000)
+    {
+        MessageBoxW(hwnd, L"Code Red \u95ea\u70c1\u5468\u671f\u9700\u8981\u5728 60 \u5230 2000 \u6beb\u79d2\u4e4b\u95f4\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    const UINT codeRedFlashCount = GetDlgItemInt(hwnd, IDC_CODERED_FLASH_COUNT_EDIT, &translated, FALSE);
+    if (!translated || codeRedFlashCount < 1 || codeRedFlashCount > 100)
+    {
+        MessageBoxW(hwnd, L"Code Red \u95ea\u70c1\u6b21\u6570\u9700\u8981\u5728 1 \u5230 100 \u4e4b\u95f4\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
     std::wstring message(2048, L'\0');
     const int length = GetDlgItemTextW(hwnd, IDC_MESSAGE_EDIT, message.data(), static_cast<int>(message.size()));
     message.resize(std::max(length, 0));
@@ -867,7 +1798,57 @@ bool ReadSettingsFromControls(HWND hwnd, ReminderConfig& config)
     config.animationDurationMs = static_cast<int>(duration);
     config.fadeCycles = static_cast<int>(cycles);
     config.peakHoldMs = static_cast<int>(holdMs);
+    config.codeRedFlashCycleMs = static_cast<int>(codeRedFlashMs);
+    config.codeRedFlashCount = static_cast<int>(codeRedFlashCount);
     config.message = message;
+
+    HWND fontCombo = GetDlgItem(hwnd, IDC_FONT_COMBO);
+    const LRESULT fontIndex = fontCombo ? SendMessageW(fontCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
+    if (!fontCombo || fontIndex == CB_ERR)
+    {
+        MessageBoxW(hwnd, L"\u8bf7\u9009\u62e9\u5b57\u4f53\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    wchar_t fontName[128]{};
+    SendMessageW(fontCombo, CB_GETLBTEXT, fontIndex, reinterpret_cast<LPARAM>(fontName));
+    config.fontName = fontName;
+    if (!IsSupportedFont(config.fontName))
+    {
+        MessageBoxW(hwnd, L"\u5f53\u524d\u5b57\u4f53\u4e0d\u5728\u652f\u6301\u5217\u8868\u4e2d\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    HWND modeCombo = GetDlgItem(hwnd, IDC_ADAPTER_MODE_COMBO);
+    HWND adapterCombo = GetDlgItem(hwnd, IDC_ADAPTER_COMBO);
+    const LRESULT modeIndex = modeCombo ? SendMessageW(modeCombo, CB_GETCURSEL, 0, 0) : 0;
+    config.networkAutoSelect = (modeIndex != 1);
+    config.manualAdapterId.clear();
+
+    if (!config.networkAutoSelect)
+    {
+        if (!adapterCombo)
+        {
+            MessageBoxW(hwnd, L"\u624b\u52a8\u7f51\u5361\u9009\u62e9\u63a7\u4ef6\u4e0d\u53ef\u7528\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+
+        const LRESULT selectedAdapterItem = SendMessageW(adapterCombo, CB_GETCURSEL, 0, 0);
+        if (selectedAdapterItem == CB_ERR)
+        {
+            MessageBoxW(hwnd, L"\u8bf7\u9009\u62e9\u4e00\u4e2a\u624b\u52a8\u7f51\u5361\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+
+        const LRESULT adapterData = SendMessageW(adapterCombo, CB_GETITEMDATA, selectedAdapterItem, 0);
+        if (adapterData == CB_ERR || adapterData < 0 || static_cast<size_t>(adapterData) >= g_app.discoveredAdapters.size())
+        {
+            MessageBoxW(hwnd, L"\u624b\u52a8\u7f51\u5361\u9009\u62e9\u65e0\u6548\uff0c\u8bf7\u91cd\u8bd5\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        config.manualAdapterId = g_app.discoveredAdapters[static_cast<size_t>(adapterData)].adapterId;
+    }
+
     return true;
 }
 
@@ -876,6 +1857,7 @@ void ApplyConfigAndPersist(const ReminderConfig& config)
     g_app.config = config;
     SaveCurrentConfig();
     ResetScheduleAnchor();
+    ReinitializeBroadcastSocket();
 }
 
 void OpenSettingsWindow();
@@ -892,6 +1874,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     }
     case WM_CREATE:
     {
+        RefreshDiscoveredAdaptersForUi();
         CreateSettingsControls(hwnd);
         PopulateSettingsControls(hwnd, g_app.config);
         HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -901,6 +1884,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_COMMAND:
     {
         auto* state = reinterpret_cast<SettingsWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (LOWORD(wParam) == IDC_ADAPTER_MODE_COMBO && HIWORD(wParam) == CBN_SELCHANGE)
+        {
+            HWND modeCombo = GetDlgItem(hwnd, IDC_ADAPTER_MODE_COMBO);
+            HWND adapterCombo = GetDlgItem(hwnd, IDC_ADAPTER_COMBO);
+            const LRESULT modeIndex = modeCombo ? SendMessageW(modeCombo, CB_GETCURSEL, 0, 0) : 0;
+            EnableWindow(adapterCombo, modeIndex == 1);
+            return 0;
+        }
         switch (LOWORD(wParam))
         {
         case IDC_TOP_COLOR_BUTTON:
@@ -951,7 +1942,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             const ReminderConfig previous = g_app.config;
             g_app.config = preview;
-            ShowReminderNow();
+            ShowReminderNow(false);
             g_app.config = previous;
             return 0;
         }
@@ -1017,7 +2008,7 @@ void OpenSettingsWindow()
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         430,
-        560,
+        760,
         nullptr,
         nullptr,
         g_app.instance,
@@ -1038,11 +2029,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_app.mainWindow = hwnd;
         AddTrayIcon();
         SetTimer(hwnd, kScheduleTimerId, kCheckIntervalMs, nullptr);
+        SetTimer(hwnd, kBroadcastPollTimerId, kBroadcastPollMs, nullptr);
+        CreateBroadcastWindow();
         return 0;
     case WM_TIMER:
         if (wParam == kScheduleTimerId)
         {
             HandleScheduleTick();
+        }
+        else if (wParam == kBroadcastPollTimerId)
+        {
+            PollCodeRedBroadcast();
         }
         else if (wParam == kOverlayAnimationTimerId)
         {
@@ -1060,7 +2057,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             OpenSettingsWindow();
             return 0;
         case IDM_TRAY_TEST:
-            ShowReminderNow();
+            ShowReminderNow(false);
+            return 0;
+        case IDM_TRAY_SEND_CODE_RED:
+            TriggerCodeRed("tray_menu");
+            SendCodeRedBroadcast();
             return 0;
         case IDM_TRAY_EXIT:
             DestroyWindow(hwnd);
@@ -1079,10 +2080,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             OpenSettingsWindow();
         }
         return 0;
+    case WM_DISPLAYCHANGE:
+        RepositionBroadcastWindow();
+        return 0;
     case WM_DESTROY:
         KillTimer(hwnd, kScheduleTimerId);
+        KillTimer(hwnd, kBroadcastPollTimerId);
         DestroyOverlayWindows();
         RemoveTrayIcon();
+        if (g_app.broadcastWindow && IsWindow(g_app.broadcastWindow))
+        {
+            DestroyWindow(g_app.broadcastWindow);
+        }
+        CloseBroadcastSocket();
         if (g_app.settingsWindow && IsWindow(g_app.settingsWindow))
         {
             DestroyWindow(g_app.settingsWindow);
@@ -1130,7 +2140,18 @@ ATOM RegisterWindowClasses(HINSTANCE instance)
     settingsClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     const ATOM settingsAtom = RegisterClassExW(&settingsClass);
 
-    return (mainAtom != 0 && overlayAtom != 0 && settingsAtom != 0) ? settingsAtom : 0;
+    WNDCLASSEXW broadcastClass{};
+    broadcastClass.cbSize = sizeof(broadcastClass);
+    broadcastClass.lpfnWndProc = BroadcastWndProc;
+    broadcastClass.hInstance = instance;
+    broadcastClass.lpszClassName = kBroadcastWindowClass;
+    broadcastClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    broadcastClass.hIcon = g_app.appIcon;
+    broadcastClass.hIconSm = g_app.appIcon;
+    broadcastClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    const ATOM broadcastAtom = RegisterClassExW(&broadcastClass);
+
+    return (mainAtom != 0 && overlayAtom != 0 && settingsAtom != 0 && broadcastAtom != 0) ? broadcastAtom : 0;
 }
 }
 
@@ -1147,8 +2168,24 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     g_app.exeDir = GetExeDirectory();
     g_app.configPath = g_app.exeDir + L"\\settings.ini";
+    wchar_t computerName[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD computerNameSize = MAX_COMPUTERNAME_LENGTH + 1;
+    GetComputerNameW(computerName, &computerNameSize);
+    WriteLogLine("=== ReminderApp startup ===");
+    WriteLogLine(std::string("HOST name=") + SanitizeLogText(WideToUtf8(computerName)));
+
     LoadConfig();
+    g_app.activeVisual = {
+        g_app.config.message,
+        g_app.config.gradientTop,
+        g_app.config.gradientBottom,
+        PickReadableTextColor(g_app.config.gradientTop, g_app.config.gradientBottom),
+        g_app.config.fontName };
     ResetScheduleAnchor();
+    if (!InitBroadcastSocket())
+    {
+        WriteLogLine("SOCKET init_failed");
+    }
 
     if (!RegisterWindowClasses(instance))
     {

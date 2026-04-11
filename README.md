@@ -4,14 +4,21 @@ Windows tray reminder app that shows a full-screen overlay on all monitors.
 
 ## Features
 
-- Settings UI from tray menu (`打开设置`)
+- Settings UI from tray menu
 - Interval reminder from app start, every `N` minutes
 - Editable message text
 - Editable gradient top/bottom colors
+- Auto text color (black/white) based on selected background colors for readability
+- Selectable popup font: `Microsoft YaHei`, `SimSun`, `KaiTi`, `Times New Roman`, `Consolas`
 - Built-in recommended color presets (green, blue, warm, dark)
 - Editable animation total duration, fade count, and peak hold time
+- `Code Red` uses independent fast flashing settings (flash cycle ms + flash count)
 - Last fade cycle no longer fades out; it transitions directly into final hold
 - After all fade cycles finish, overlay stays visible until any key press or mouse move
+- Small always-on-top desktop button to send `Code Red` broadcast
+- LAN `Code Red` broadcast: all running clients show a red alert with text `Code Red`
+- Adapter selection supports `Auto` (default) and manual override in Settings
+- Auto mode prioritizes active LAN/default-route adapters and deprioritizes common VPN/virtual adapters
 
 ## Build
 
@@ -32,8 +39,17 @@ duration_ms=6000
 fade_cycles=3
 peak_hold_ms=350
 
+[code_red]
+flash_cycle_ms=120
+flash_count=12
+
 [display]
 top_color=#3CA95E
 bottom_color=#124B2A
+font_name=Microsoft YaHei
 message=起身活动一下\n活动肩颈，喝点水，看向远处
+
+[network]
+adapter_mode=auto
+adapter_id=
 ```
