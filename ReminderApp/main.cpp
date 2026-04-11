@@ -1407,7 +1407,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             line.width += width;
         };
 
-        const int maxWidth = std::max(100, textRect.right - textRect.left);
+        const int textAreaWidth = static_cast<int>(textRect.right - textRect.left);
+        const int textAreaHeight = static_cast<int>(textRect.bottom - textRect.top);
+        const int maxWidth = std::max(100, textAreaWidth);
         std::vector<RenderLine> lines;
         RenderLine currentLine{};
         for (wchar_t ch : message)
@@ -1447,9 +1449,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetTextMetricsW(hdc, &tmEn);
         SelectObject(hdc, old);
 
-        const int lineHeight = std::max(tmZh.tmHeight, tmEn.tmHeight) + 4;
+        const int lineHeight = std::max(static_cast<int>(tmZh.tmHeight), static_cast<int>(tmEn.tmHeight)) + 4;
         const int textHeight = static_cast<int>(lines.size()) * lineHeight;
-        int y = textRect.top + std::max(0, ((textRect.bottom - textRect.top) - textHeight) / 2);
+        int y = static_cast<int>(textRect.top) + std::max(0, (textAreaHeight - textHeight) / 2);
 
         for (const auto& line : lines)
         {
@@ -1620,7 +1622,7 @@ void UpdateAnimation()
         const DWORD elapsed = GetTickCount() - g_app.animationStartTick;
         if (elapsed >= static_cast<DWORD>(totalDuration))
         {
-            BeginDismissWait();
+            DestroyOverlayWindows();
             return;
         }
 
