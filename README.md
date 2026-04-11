@@ -9,7 +9,10 @@ Windows tray reminder app that shows a full-screen overlay on all monitors.
 - Editable message text
 - Editable gradient top/bottom colors
 - Auto text color (black/white) based on selected background colors for readability
-- Selectable popup font: `Microsoft YaHei`, `SimSun`, `KaiTi`, `Times New Roman`, `Consolas`
+- Mixed-language font rendering in one sentence:
+  - Chinese chars use selected Chinese font (`Microsoft YaHei`, `SimSun`, `KaiTi`)
+  - English chars use selected English font (`Times New Roman`, `Consolas`, `Microsoft YaHei`)
+- Configurable font size percent
 - Built-in recommended color presets (green, blue, warm, dark)
 - Editable animation total duration, fade count, and peak hold time
 - `Code Red` uses independent fast flashing settings (flash cycle ms + flash count)
@@ -46,7 +49,9 @@ flash_count=12
 [display]
 top_color=#3CA95E
 bottom_color=#124B2A
-font_name=Microsoft YaHei
+chinese_font_name=Microsoft YaHei
+english_font_name=Times New Roman
+font_size_percent=100
 message=起身活动一下\n活动肩颈，喝点水，看向远处
 
 [network]

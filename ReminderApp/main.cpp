@@ -16,6 +16,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -60,9 +61,11 @@ constexpr int IDC_PRESET_DARK = 50016;
 constexpr int IDC_BROADCAST_BUTTON = 50017;
 constexpr int IDC_ADAPTER_MODE_COMBO = 50018;
 constexpr int IDC_ADAPTER_COMBO = 50019;
-constexpr int IDC_FONT_COMBO = 50020;
+constexpr int IDC_CHINESE_FONT_COMBO = 50020;
 constexpr int IDC_CODERED_FLASH_MS_EDIT = 50021;
 constexpr int IDC_CODERED_FLASH_COUNT_EDIT = 50022;
+constexpr int IDC_ENGLISH_FONT_COMBO = 50023;
+constexpr int IDC_FONT_SIZE_EDIT = 50024;
 
 constexpr u_short kBroadcastPort = 41041;
 constexpr int kBroadcastPollMs = 150;
@@ -79,9 +82,11 @@ struct ReminderConfig
     int peakHoldMs = 350;
     int codeRedFlashCycleMs = 120;
     int codeRedFlashCount = 12;
+    int fontSizePercent = 100;
     COLORREF gradientTop = RGB(60, 169, 94);
     COLORREF gradientBottom = RGB(18, 75, 42);
-    std::wstring fontName = L"Microsoft YaHei";
+    std::wstring chineseFontName = L"Microsoft YaHei";
+    std::wstring englishFontName = L"Times New Roman";
     std::wstring message = L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904";
     bool networkAutoSelect = true;
     std::wstring manualAdapterId;
@@ -93,7 +98,9 @@ struct OverlayWindowData
     COLORREF gradientTop;
     COLORREF gradientBottom;
     COLORREF textColor;
-    std::wstring fontName;
+    std::wstring chineseFontName;
+    std::wstring englishFontName;
+    int fontSizePercent;
 };
 
 struct ReminderVisual
@@ -102,7 +109,9 @@ struct ReminderVisual
     COLORREF gradientTop = RGB(60, 169, 94);
     COLORREF gradientBottom = RGB(18, 75, 42);
     COLORREF textColor = RGB(255, 255, 255);
-    std::wstring fontName = L"Microsoft YaHei";
+    std::wstring chineseFontName = L"Microsoft YaHei";
+    std::wstring englishFontName = L"Times New Roman";
+    int fontSizePercent = 100;
 };
 
 struct NetworkAdapterInfo
@@ -252,11 +261,13 @@ void LogConfigSnapshot(const char* stage)
         << " peak_hold_ms=" << g_app.config.peakHoldMs
         << " code_red_flash_cycle_ms=" << g_app.config.codeRedFlashCycleMs
         << " code_red_flash_count=" << g_app.config.codeRedFlashCount
+        << " font_size_percent=" << g_app.config.fontSizePercent
         << " adapter_mode=" << (g_app.config.networkAutoSelect ? "auto" : "manual")
         << " adapter_id=" << SanitizeLogText(WideToUtf8(g_app.config.manualAdapterId))
         << " top_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientTop)))
         << " bottom_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientBottom)))
-        << " font=" << SanitizeLogText(WideToUtf8(g_app.config.fontName))
+        << " zh_font=" << SanitizeLogText(WideToUtf8(g_app.config.chineseFontName))
+        << " en_font=" << SanitizeLogText(WideToUtf8(g_app.config.englishFontName))
         << " message=" << SanitizeLogText(WideToUtf8(g_app.config.message));
     WriteLogLine(os.str());
 }
@@ -343,22 +354,47 @@ bool ParseColor(const std::wstring& value, COLORREF& color)
     return true;
 }
 
-const std::vector<std::wstring>& GetAvailableFonts()
+const std::vector<std::wstring>& GetChineseFonts()
 {
     static const std::vector<std::wstring> fonts = {
         L"Microsoft YaHei",
         L"SimSun",
-        L"KaiTi",
-        L"Times New Roman",
-        L"Consolas"
+        L"KaiTi"
     };
     return fonts;
 }
 
-bool IsSupportedFont(const std::wstring& fontName)
+const std::vector<std::wstring>& GetEnglishFonts()
 {
-    const auto& fonts = GetAvailableFonts();
+    static const std::vector<std::wstring> fonts = {
+        L"Times New Roman",
+        L"Consolas",
+        L"Microsoft YaHei"
+    };
+    return fonts;
+}
+
+bool IsSupportedChineseFont(const std::wstring& fontName)
+{
+    const auto& fonts = GetChineseFonts();
     return std::find(fonts.begin(), fonts.end(), fontName) != fonts.end();
+}
+
+bool IsSupportedEnglishFont(const std::wstring& fontName)
+{
+    const auto& fonts = GetEnglishFonts();
+    return std::find(fonts.begin(), fonts.end(), fontName) != fonts.end();
+}
+
+bool IsLikelyChineseCharacter(wchar_t ch)
+{
+    const unsigned int code = static_cast<unsigned int>(ch);
+    return
+        (code >= 0x3400 && code <= 0x4DBF) ||
+        (code >= 0x4E00 && code <= 0x9FFF) ||
+        (code >= 0xF900 && code <= 0xFAFF) ||
+        (code >= 0x3000 && code <= 0x303F) ||
+        (code >= 0xFF00 && code <= 0xFFEF);
 }
 
 double RelativeLuminance(COLORREF color)
@@ -413,7 +449,9 @@ void WriteDefaultConfigFile(const std::wstring& path)
         L"[display]\n"
         L"top_color=#3CA95E\n"
         L"bottom_color=#124B2A\n"
-        L"font_name=Microsoft YaHei\n"
+        L"chinese_font_name=Microsoft YaHei\n"
+        L"english_font_name=Times New Roman\n"
+        L"font_size_percent=100\n"
         L"message=\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904\n"
         L"\n"
         L"[network]\n"
@@ -437,6 +475,8 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
     }
 
     ReminderConfig config;
+    bool hasChineseFont = false;
+    bool hasEnglishFont = false;
     if (!file)
     {
         return config;
@@ -519,7 +559,22 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
             }
             else if (section == L"display" && key == L"font_name")
             {
-                config.fontName = value;
+                config.chineseFontName = value;
+                config.englishFontName = value;
+            }
+            else if (section == L"display" && key == L"chinese_font_name")
+            {
+                config.chineseFontName = value;
+                hasChineseFont = true;
+            }
+            else if (section == L"display" && key == L"english_font_name")
+            {
+                config.englishFontName = value;
+                hasEnglishFont = true;
+            }
+            else if (section == L"display" && key == L"font_size_percent")
+            {
+                config.fontSizePercent = std::stoi(value);
             }
             else if (section == L"network" && key == L"adapter_mode")
             {
@@ -542,9 +597,22 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
     config.peakHoldMs = std::clamp(config.peakHoldMs, 0, 5000);
     config.codeRedFlashCycleMs = std::clamp(config.codeRedFlashCycleMs, 60, 2000);
     config.codeRedFlashCount = std::clamp(config.codeRedFlashCount, 1, 100);
-    if (!IsSupportedFont(config.fontName))
+    config.fontSizePercent = std::clamp(config.fontSizePercent, 50, 300);
+    if (!hasChineseFont && !IsSupportedChineseFont(config.chineseFontName))
     {
-        config.fontName = L"Microsoft YaHei";
+        config.chineseFontName = L"Microsoft YaHei";
+    }
+    if (!hasEnglishFont && !IsSupportedEnglishFont(config.englishFontName))
+    {
+        config.englishFontName = L"Times New Roman";
+    }
+    if (!IsSupportedChineseFont(config.chineseFontName))
+    {
+        config.chineseFontName = L"Microsoft YaHei";
+    }
+    if (!IsSupportedEnglishFont(config.englishFontName))
+    {
+        config.englishFontName = L"Times New Roman";
     }
     if (config.message.empty())
     {
@@ -571,7 +639,9 @@ void SaveConfigFile(const std::wstring& path, const ReminderConfig& config)
         << L"[display]\n"
         << L"top_color=" << ColorToHex(config.gradientTop) << L"\n"
         << L"bottom_color=" << ColorToHex(config.gradientBottom) << L"\n"
-        << L"font_name=" << config.fontName << L"\n"
+        << L"chinese_font_name=" << config.chineseFontName << L"\n"
+        << L"english_font_name=" << config.englishFontName << L"\n"
+        << L"font_size_percent=" << config.fontSizePercent << L"\n"
         << L"message=" << EscapeMessage(config.message) << L"\n\n"
         << L"[network]\n"
         << L"adapter_mode=" << (config.networkAutoSelect ? L"auto" : L"manual") << L"\n"
@@ -1275,12 +1345,18 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetTextColor(hdc, textColor);
 
         const int height = rect.bottom - rect.top;
-        const int fontSize = std::max(44, height / 10);
-        HFONT font = CreateFontW(
+        const int sizePercent = std::clamp(data ? data->fontSizePercent : g_app.config.fontSizePercent, 50, 300);
+        const int baseFontSize = std::max(44, height / 10);
+        const int fontSize = std::max(24, (baseFontSize * sizePercent) / 100);
+
+        HFONT chineseFont = CreateFontW(
             fontSize, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-            VARIABLE_PITCH, (data && !data->fontName.empty()) ? data->fontName.c_str() : g_app.config.fontName.c_str());
-        HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, font));
+            VARIABLE_PITCH, (data && !data->chineseFontName.empty()) ? data->chineseFontName.c_str() : g_app.config.chineseFontName.c_str());
+        HFONT englishFont = CreateFontW(
+            fontSize, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            VARIABLE_PITCH, (data && !data->englishFontName.empty()) ? data->englishFontName.c_str() : g_app.config.englishFontName.c_str());
 
         const std::wstring message = data ? data->message : L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b";
 
@@ -1291,10 +1367,110 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             rect.bottom - (rect.bottom - rect.top) / 4
         };
 
-        DrawTextW(hdc, message.c_str(), -1, &textRect, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+        struct RenderRun
+        {
+            std::wstring text;
+            bool useChineseFont = false;
+            int width = 0;
+        };
+        struct RenderLine
+        {
+            std::vector<RenderRun> runs;
+            int width = 0;
+        };
 
-        SelectObject(hdc, oldFont);
-        DeleteObject(font);
+        auto measureChar = [&](wchar_t ch, bool useChineseFont) -> int
+        {
+            HFONT targetFont = useChineseFont ? chineseFont : englishFont;
+            HFONT old = static_cast<HFONT>(SelectObject(hdc, targetFont));
+            SIZE size{};
+            GetTextExtentPoint32W(hdc, &ch, 1, &size);
+            SelectObject(hdc, old);
+            return size.cx;
+        };
+
+        auto appendCharToLine = [&](RenderLine& line, wchar_t ch, bool useChineseFont, int width)
+        {
+            if (!line.runs.empty() && line.runs.back().useChineseFont == useChineseFont)
+            {
+                line.runs.back().text.push_back(ch);
+                line.runs.back().width += width;
+            }
+            else
+            {
+                RenderRun run{};
+                run.text.push_back(ch);
+                run.useChineseFont = useChineseFont;
+                run.width = width;
+                line.runs.push_back(std::move(run));
+            }
+            line.width += width;
+        };
+
+        const int maxWidth = std::max(100, textRect.right - textRect.left);
+        std::vector<RenderLine> lines;
+        RenderLine currentLine{};
+        for (wchar_t ch : message)
+        {
+            if (ch == L'\r')
+            {
+                continue;
+            }
+            if (ch == L'\n')
+            {
+                lines.push_back(std::move(currentLine));
+                currentLine = RenderLine{};
+                continue;
+            }
+
+            const bool useChineseFont = IsLikelyChineseCharacter(ch);
+            const int charWidth = measureChar(ch, useChineseFont);
+
+            if (currentLine.width > 0 && currentLine.width + charWidth > maxWidth)
+            {
+                lines.push_back(std::move(currentLine));
+                currentLine = RenderLine{};
+            }
+            appendCharToLine(currentLine, ch, useChineseFont, charWidth);
+        }
+        lines.push_back(std::move(currentLine));
+        if (lines.empty())
+        {
+            lines.push_back(RenderLine{});
+        }
+
+        TEXTMETRICW tmZh{};
+        TEXTMETRICW tmEn{};
+        HFONT old = static_cast<HFONT>(SelectObject(hdc, chineseFont));
+        GetTextMetricsW(hdc, &tmZh);
+        SelectObject(hdc, englishFont);
+        GetTextMetricsW(hdc, &tmEn);
+        SelectObject(hdc, old);
+
+        const int lineHeight = std::max(tmZh.tmHeight, tmEn.tmHeight) + 4;
+        const int textHeight = static_cast<int>(lines.size()) * lineHeight;
+        int y = textRect.top + std::max(0, ((textRect.bottom - textRect.top) - textHeight) / 2);
+
+        for (const auto& line : lines)
+        {
+            int x = textRect.left + std::max(0, (maxWidth - line.width) / 2);
+            for (const auto& run : line.runs)
+            {
+                HFONT targetFont = run.useChineseFont ? chineseFont : englishFont;
+                HFONT oldRun = static_cast<HFONT>(SelectObject(hdc, targetFont));
+                TextOutW(hdc, x, y, run.text.c_str(), static_cast<int>(run.text.size()));
+                SelectObject(hdc, oldRun);
+                x += run.width;
+            }
+            y += lineHeight;
+            if (y > textRect.bottom)
+            {
+                break;
+            }
+        }
+
+        DeleteObject(chineseFont);
+        DeleteObject(englishFont);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1325,7 +1501,9 @@ BOOL CALLBACK CreateOverlayForMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM)
         g_app.activeVisual.gradientTop,
         g_app.activeVisual.gradientBottom,
         g_app.activeVisual.textColor,
-        g_app.activeVisual.fontName };
+        g_app.activeVisual.chineseFontName,
+        g_app.activeVisual.englishFontName,
+        g_app.activeVisual.fontSizePercent };
 
     HWND overlay = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -1362,7 +1540,9 @@ bool ShowReminderNow(bool codeRedMode)
         g_app.activeVisual.message = kCodeRedMessage;
         g_app.activeVisual.gradientTop = kCodeRedTop;
         g_app.activeVisual.gradientBottom = kCodeRedBottom;
-        g_app.activeVisual.fontName = g_app.config.fontName;
+        g_app.activeVisual.chineseFontName = g_app.config.chineseFontName;
+        g_app.activeVisual.englishFontName = g_app.config.englishFontName;
+        g_app.activeVisual.fontSizePercent = g_app.config.fontSizePercent;
         g_app.activeVisual.textColor = PickReadableTextColor(kCodeRedTop, kCodeRedBottom);
     }
     else
@@ -1370,7 +1550,9 @@ bool ShowReminderNow(bool codeRedMode)
         g_app.activeVisual.message = g_app.config.message;
         g_app.activeVisual.gradientTop = g_app.config.gradientTop;
         g_app.activeVisual.gradientBottom = g_app.config.gradientBottom;
-        g_app.activeVisual.fontName = g_app.config.fontName;
+        g_app.activeVisual.chineseFontName = g_app.config.chineseFontName;
+        g_app.activeVisual.englishFontName = g_app.config.englishFontName;
+        g_app.activeVisual.fontSizePercent = g_app.config.fontSizePercent;
         g_app.activeVisual.textColor = PickReadableTextColor(g_app.config.gradientTop, g_app.config.gradientBottom);
     }
 
@@ -1378,7 +1560,9 @@ bool ShowReminderNow(bool codeRedMode)
     visualLog
         << "VISUAL mode=" << (codeRedMode ? "code_red" : "normal")
         << " text_color=" << WideToUtf8(ColorToHex(g_app.activeVisual.textColor))
-        << " font=" << SanitizeLogText(WideToUtf8(g_app.activeVisual.fontName));
+        << " zh_font=" << SanitizeLogText(WideToUtf8(g_app.activeVisual.chineseFontName))
+        << " en_font=" << SanitizeLogText(WideToUtf8(g_app.activeVisual.englishFontName))
+        << " font_size_percent=" << g_app.activeVisual.fontSizePercent;
     WriteLogLine(visualLog.str());
 
     if (g_app.isShowingReminder)
@@ -1608,33 +1792,54 @@ void PopulateAdapterControls(HWND hwnd, const ReminderConfig& config)
     EnableWindow(adapterCombo, !config.networkAutoSelect);
 }
 
-void PopulateFontControl(HWND hwnd, const ReminderConfig& config)
+void PopulateFontControls(HWND hwnd, const ReminderConfig& config)
 {
-    HWND fontCombo = GetDlgItem(hwnd, IDC_FONT_COMBO);
-    if (!fontCombo)
+    HWND zhFontCombo = GetDlgItem(hwnd, IDC_CHINESE_FONT_COMBO);
+    HWND enFontCombo = GetDlgItem(hwnd, IDC_ENGLISH_FONT_COMBO);
+    if (!zhFontCombo || !enFontCombo)
     {
         return;
     }
 
-    SendMessageW(fontCombo, CB_RESETCONTENT, 0, 0);
-    const auto& fonts = GetAvailableFonts();
-    int selected = -1;
-    for (size_t i = 0; i < fonts.size(); ++i)
+    SendMessageW(zhFontCombo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(enFontCombo, CB_RESETCONTENT, 0, 0);
+    int zhSelected = -1;
+    int enSelected = -1;
+
+    const auto& zhFonts = GetChineseFonts();
+    for (size_t i = 0; i < zhFonts.size(); ++i)
     {
-        const LRESULT index = SendMessageW(fontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(fonts[i].c_str()));
-        if (fonts[i] == config.fontName)
+        const LRESULT index = SendMessageW(zhFontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(zhFonts[i].c_str()));
+        if (zhFonts[i] == config.chineseFontName)
         {
-            selected = static_cast<int>(index);
+            zhSelected = static_cast<int>(index);
+        }
+    }
+    const auto& enFonts = GetEnglishFonts();
+    for (size_t i = 0; i < enFonts.size(); ++i)
+    {
+        const LRESULT index = SendMessageW(enFontCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(enFonts[i].c_str()));
+        if (enFonts[i] == config.englishFontName)
+        {
+            enSelected = static_cast<int>(index);
         }
     }
 
-    if (selected < 0 && SendMessageW(fontCombo, CB_GETCOUNT, 0, 0) > 0)
+    if (zhSelected < 0 && SendMessageW(zhFontCombo, CB_GETCOUNT, 0, 0) > 0)
     {
-        selected = 0;
+        zhSelected = 0;
     }
-    if (selected >= 0)
+    if (enSelected < 0 && SendMessageW(enFontCombo, CB_GETCOUNT, 0, 0) > 0)
     {
-        SendMessageW(fontCombo, CB_SETCURSEL, selected, 0);
+        enSelected = 0;
+    }
+    if (zhSelected >= 0)
+    {
+        SendMessageW(zhFontCombo, CB_SETCURSEL, zhSelected, 0);
+    }
+    if (enSelected >= 0)
+    {
+        SendMessageW(enFontCombo, CB_SETCURSEL, enSelected, 0);
     }
 }
 
@@ -1646,12 +1851,13 @@ void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
     SetDlgItemInt(hwnd, IDC_HOLD_EDIT, config.peakHoldMs, FALSE);
     SetDlgItemInt(hwnd, IDC_CODERED_FLASH_MS_EDIT, config.codeRedFlashCycleMs, FALSE);
     SetDlgItemInt(hwnd, IDC_CODERED_FLASH_COUNT_EDIT, config.codeRedFlashCount, FALSE);
+    SetDlgItemInt(hwnd, IDC_FONT_SIZE_EDIT, config.fontSizePercent, FALSE);
     SetDlgItemTextW(hwnd, IDC_MESSAGE_EDIT, config.message.c_str());
     SetDlgItemTextW(hwnd, IDC_TOP_COLOR_BUTTON, ColorToHex(config.gradientTop).c_str());
     SetDlgItemTextW(hwnd, IDC_BOTTOM_COLOR_BUTTON, ColorToHex(config.gradientBottom).c_str());
     InvalidateRect(GetDlgItem(hwnd, IDC_TOP_COLOR_PREVIEW), nullptr, TRUE);
     InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
-    PopulateFontControl(hwnd, config);
+    PopulateFontControls(hwnd, config);
     PopulateAdapterControls(hwnd, config);
 }
 
@@ -1675,42 +1881,48 @@ void CreateSettingsControls(HWND hwnd)
     CreateWindowW(L"STATIC", L"\u5cf0\u503c\u6301\u7eed\u65f6\u95f4\uff08\u6beb\u79d2\uff09", labelStyle, 20, 134, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(L"EDIT", L"", editStyle, 270, 132, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HOLD_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u5b57\u4f53", labelStyle, 20, 172, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 168, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u4e2d\u6587\u5b57\u4f53", labelStyle, 20, 172, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 168, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHINESE_FONT_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u5468\u671f\uff08\u6beb\u79d2\uff09", labelStyle, 20, 210, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 206, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_MS_EDIT)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u82f1\u6587\u5b57\u4f53", labelStyle, 20, 210, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 206, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ENGLISH_FONT_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u6b21\u6570", labelStyle, 20, 248, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 244, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_COUNT_EDIT)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5b57\u4f53\u5927\u5c0f\uff08%\uff09", labelStyle, 20, 248, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 244, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 286, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 282, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u5468\u671f\uff08\u6beb\u79d2\uff09", labelStyle, 20, 286, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 282, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_MS_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 324, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 320, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u6b21\u6570", labelStyle, 20, 324, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 320, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_COUNT_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 362, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 358, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 358, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 362, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 358, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 400, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 396, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 396, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 400, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 396, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 438, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 434, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 434, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 434, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 434, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 438, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 434, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 434, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 472, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 476, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 472, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 472, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 514, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 510, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 510, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 510, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 510, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 548, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(
         L"EDIT",
         L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
         20,
-        498,
+        574,
         370,
         95,
         hwnd,
@@ -1718,9 +1930,9 @@ void CreateSettingsControls(HWND hwnd)
         g_app.instance,
         nullptr);
 
-    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 606, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 606, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 606, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 682, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 682, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 682, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
 }
 
 bool ChooseConfigColor(HWND owner, COLORREF& color)
@@ -1785,6 +1997,13 @@ bool ReadSettingsFromControls(HWND hwnd, ReminderConfig& config)
         return false;
     }
 
+    const UINT fontSizePercent = GetDlgItemInt(hwnd, IDC_FONT_SIZE_EDIT, &translated, FALSE);
+    if (!translated || fontSizePercent < 50 || fontSizePercent > 300)
+    {
+        MessageBoxW(hwnd, L"\u5b57\u4f53\u5927\u5c0f\u767e\u5206\u6bd4\u9700\u8981\u5728 50 \u5230 300 \u4e4b\u95f4\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
     std::wstring message(2048, L'\0');
     const int length = GetDlgItemTextW(hwnd, IDC_MESSAGE_EDIT, message.data(), static_cast<int>(message.size()));
     message.resize(std::max(length, 0));
@@ -1800,20 +2019,26 @@ bool ReadSettingsFromControls(HWND hwnd, ReminderConfig& config)
     config.peakHoldMs = static_cast<int>(holdMs);
     config.codeRedFlashCycleMs = static_cast<int>(codeRedFlashMs);
     config.codeRedFlashCount = static_cast<int>(codeRedFlashCount);
+    config.fontSizePercent = static_cast<int>(fontSizePercent);
     config.message = message;
 
-    HWND fontCombo = GetDlgItem(hwnd, IDC_FONT_COMBO);
-    const LRESULT fontIndex = fontCombo ? SendMessageW(fontCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
-    if (!fontCombo || fontIndex == CB_ERR)
+    HWND zhFontCombo = GetDlgItem(hwnd, IDC_CHINESE_FONT_COMBO);
+    HWND enFontCombo = GetDlgItem(hwnd, IDC_ENGLISH_FONT_COMBO);
+    const LRESULT zhFontIndex = zhFontCombo ? SendMessageW(zhFontCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
+    const LRESULT enFontIndex = enFontCombo ? SendMessageW(enFontCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
+    if (!zhFontCombo || !enFontCombo || zhFontIndex == CB_ERR || enFontIndex == CB_ERR)
     {
-        MessageBoxW(hwnd, L"\u8bf7\u9009\u62e9\u5b57\u4f53\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        MessageBoxW(hwnd, L"\u8bf7\u9009\u62e9\u4e2d\u82f1\u6587\u5b57\u4f53\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
         return false;
     }
 
-    wchar_t fontName[128]{};
-    SendMessageW(fontCombo, CB_GETLBTEXT, fontIndex, reinterpret_cast<LPARAM>(fontName));
-    config.fontName = fontName;
-    if (!IsSupportedFont(config.fontName))
+    wchar_t zhFontName[128]{};
+    wchar_t enFontName[128]{};
+    SendMessageW(zhFontCombo, CB_GETLBTEXT, zhFontIndex, reinterpret_cast<LPARAM>(zhFontName));
+    SendMessageW(enFontCombo, CB_GETLBTEXT, enFontIndex, reinterpret_cast<LPARAM>(enFontName));
+    config.chineseFontName = zhFontName;
+    config.englishFontName = enFontName;
+    if (!IsSupportedChineseFont(config.chineseFontName) || !IsSupportedEnglishFont(config.englishFontName))
     {
         MessageBoxW(hwnd, L"\u5f53\u524d\u5b57\u4f53\u4e0d\u5728\u652f\u6301\u5217\u8868\u4e2d\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
         return false;
@@ -2008,7 +2233,7 @@ void OpenSettingsWindow()
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         430,
-        760,
+        840,
         nullptr,
         nullptr,
         g_app.instance,
@@ -2180,7 +2405,9 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         g_app.config.gradientTop,
         g_app.config.gradientBottom,
         PickReadableTextColor(g_app.config.gradientTop, g_app.config.gradientBottom),
-        g_app.config.fontName };
+        g_app.config.chineseFontName,
+        g_app.config.englishFontName,
+        g_app.config.fontSizePercent };
     ResetScheduleAnchor();
     if (!InitBroadcastSocket())
     {
