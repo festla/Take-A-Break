@@ -33,6 +33,7 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT_PTR kScheduleTimerId = 1001;
 constexpr UINT_PTR kBroadcastPollTimerId = 1002;
+constexpr UINT_PTR kWorkTimeTimerId = 1003;
 constexpr UINT_PTR kOverlayAnimationTimerId = 2001;
 constexpr UINT_PTR kDismissWaitTimerId = 2002;
 constexpr UINT kCheckIntervalMs = 1000;
@@ -51,6 +52,8 @@ constexpr int IDC_TOP_COLOR_BUTTON = 50006;
 constexpr int IDC_BOTTOM_COLOR_BUTTON = 50007;
 constexpr int IDC_TOP_COLOR_PREVIEW = 50008;
 constexpr int IDC_BOTTOM_COLOR_PREVIEW = 50009;
+constexpr int IDC_TEXT_COLOR_BUTTON = 50027;
+constexpr int IDC_TEXT_COLOR_PREVIEW = 50028;
 constexpr int IDC_SAVE_BUTTON = 50010;
 constexpr int IDC_CANCEL_BUTTON = 50011;
 constexpr int IDC_TEST_BUTTON = 50012;
@@ -66,6 +69,8 @@ constexpr int IDC_CODERED_FLASH_MS_EDIT = 50021;
 constexpr int IDC_CODERED_FLASH_COUNT_EDIT = 50022;
 constexpr int IDC_ENGLISH_FONT_COMBO = 50023;
 constexpr int IDC_FONT_SIZE_EDIT = 50024;
+constexpr int IDC_CODERED_MONITOR_COMBO = 50025;
+constexpr int IDC_WORKTIME_LABEL = 50026;
 
 constexpr u_short kBroadcastPort = 41041;
 constexpr int kBroadcastPollMs = 150;
@@ -85,9 +90,11 @@ struct ReminderConfig
     int fontSizePercent = 100;
     COLORREF gradientTop = RGB(60, 169, 94);
     COLORREF gradientBottom = RGB(18, 75, 42);
+    COLORREF textColor = RGB(255, 255, 255);
     std::wstring chineseFontName = L"Microsoft YaHei";
     std::wstring englishFontName = L"Times New Roman";
     std::wstring message = L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904";
+    std::wstring codeRedMonitorId;
     bool networkAutoSelect = true;
     std::wstring manualAdapterId;
 };
@@ -132,6 +139,15 @@ struct NetworkAdapterInfo
     int score = 0;
 };
 
+struct DisplayMonitorInfo
+{
+    HMONITOR handle = nullptr;
+    std::wstring deviceName;
+    std::wstring displayName;
+    RECT bounds{};
+    bool isPrimary = false;
+};
+
 struct SettingsWindowState
 {
     ReminderConfig editingConfig;
@@ -143,7 +159,10 @@ struct AppState
     HWND mainWindow = nullptr;
     HWND settingsWindow = nullptr;
     HWND broadcastWindow = nullptr;
+    HWND workTimeLabel = nullptr;
     HICON appIcon = nullptr;
+    HFONT broadcastButtonFont = nullptr;
+    HFONT workTimeFont = nullptr;
     std::vector<HWND> overlays;
     ReminderConfig config;
     std::wstring exeDir;
@@ -163,7 +182,15 @@ struct AppState
     NetworkAdapterInfo selectedAdapter{};
     bool hasSelectedAdapter = false;
     std::vector<NetworkAdapterInfo> discoveredAdapters;
+    std::vector<DisplayMonitorInfo> discoveredMonitors;
     ULONGLONG lastCodeRedTick = 0;
+    bool hasInputBaseline = false;
+    POINT inputBaselineCursor{};
+    bool inputBaselineKeyDown[256]{};
+    bool workTimeRunning = false;
+    ULONGLONG workAccumulatedMs = 0;
+    ULONGLONG workLastTick = 0;
+    int workDayKey = 0;
     COLORREF customColors[16]{};
 } g_app;
 
@@ -262,10 +289,12 @@ void LogConfigSnapshot(const char* stage)
         << " code_red_flash_cycle_ms=" << g_app.config.codeRedFlashCycleMs
         << " code_red_flash_count=" << g_app.config.codeRedFlashCount
         << " font_size_percent=" << g_app.config.fontSizePercent
+        << " code_red_monitor_id=" << SanitizeLogText(WideToUtf8(g_app.config.codeRedMonitorId))
         << " adapter_mode=" << (g_app.config.networkAutoSelect ? "auto" : "manual")
         << " adapter_id=" << SanitizeLogText(WideToUtf8(g_app.config.manualAdapterId))
         << " top_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientTop)))
         << " bottom_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientBottom)))
+        << " text_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.textColor)))
         << " zh_font=" << SanitizeLogText(WideToUtf8(g_app.config.chineseFontName))
         << " en_font=" << SanitizeLogText(WideToUtf8(g_app.config.englishFontName))
         << " message=" << SanitizeLogText(WideToUtf8(g_app.config.message));
@@ -397,39 +426,6 @@ bool IsLikelyChineseCharacter(wchar_t ch)
         (code >= 0xFF00 && code <= 0xFFEF);
 }
 
-double RelativeLuminance(COLORREF color)
-{
-    auto toLinear = [](double channel)
-    {
-        const double c = channel / 255.0;
-        return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
-    };
-
-    const double r = toLinear(static_cast<double>(GetRValue(color)));
-    const double g = toLinear(static_cast<double>(GetGValue(color)));
-    const double b = toLinear(static_cast<double>(GetBValue(color)));
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-double ContrastRatio(COLORREF a, COLORREF b)
-{
-    const double la = RelativeLuminance(a);
-    const double lb = RelativeLuminance(b);
-    const double lighter = std::max(la, lb);
-    const double darker = std::min(la, lb);
-    return (lighter + 0.05) / (darker + 0.05);
-}
-
-COLORREF PickReadableTextColor(COLORREF top, COLORREF bottom)
-{
-    const COLORREF white = RGB(255, 255, 255);
-    const COLORREF black = RGB(0, 0, 0);
-
-    const double whiteMin = std::min(ContrastRatio(white, top), ContrastRatio(white, bottom));
-    const double blackMin = std::min(ContrastRatio(black, top), ContrastRatio(black, bottom));
-    return (blackMin > whiteMin) ? black : white;
-}
-
 void WriteDefaultConfigFile(const std::wstring& path)
 {
     const char utf8Bom[] = { char(0xEF), char(0xBB), char(0xBF) };
@@ -449,10 +445,12 @@ void WriteDefaultConfigFile(const std::wstring& path)
         L"[display]\n"
         L"top_color=#3CA95E\n"
         L"bottom_color=#124B2A\n"
+        L"text_color=#FFFFFF\n"
         L"chinese_font_name=Microsoft YaHei\n"
         L"english_font_name=Times New Roman\n"
         L"font_size_percent=100\n"
         L"message=\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b\\n\u6d3b\u52a8\u80a9\u9888\uff0c\u559d\u70b9\u6c34\uff0c\u770b\u5411\u8fdc\u5904\n"
+        L"code_red_monitor_id=\n"
         L"\n"
         L"[network]\n"
         L"adapter_mode=auto\n"
@@ -557,6 +555,10 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
             {
                 ParseColor(value, config.gradientBottom);
             }
+            else if (section == L"display" && key == L"text_color")
+            {
+                ParseColor(value, config.textColor);
+            }
             else if (section == L"display" && key == L"font_name")
             {
                 config.chineseFontName = value;
@@ -575,6 +577,10 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
             else if (section == L"display" && key == L"font_size_percent")
             {
                 config.fontSizePercent = std::stoi(value);
+            }
+            else if (section == L"display" && key == L"code_red_monitor_id")
+            {
+                config.codeRedMonitorId = value;
             }
             else if (section == L"network" && key == L"adapter_mode")
             {
@@ -639,10 +645,12 @@ void SaveConfigFile(const std::wstring& path, const ReminderConfig& config)
         << L"[display]\n"
         << L"top_color=" << ColorToHex(config.gradientTop) << L"\n"
         << L"bottom_color=" << ColorToHex(config.gradientBottom) << L"\n"
+        << L"text_color=" << ColorToHex(config.textColor) << L"\n"
         << L"chinese_font_name=" << config.chineseFontName << L"\n"
         << L"english_font_name=" << config.englishFontName << L"\n"
         << L"font_size_percent=" << config.fontSizePercent << L"\n"
-        << L"message=" << EscapeMessage(config.message) << L"\n\n"
+        << L"message=" << EscapeMessage(config.message) << L"\n"
+        << L"code_red_monitor_id=" << config.codeRedMonitorId << L"\n\n"
         << L"[network]\n"
         << L"adapter_mode=" << (config.networkAutoSelect ? L"auto" : L"manual") << L"\n"
         << L"adapter_id=" << config.manualAdapterId << L"\n";
@@ -993,6 +1001,47 @@ bool ConfigureBroadcastAdapterSelection()
     return true;
 }
 
+BOOL CALLBACK CollectMonitorInfoProc(HMONITOR monitor, HDC, LPRECT, LPARAM lParam)
+{
+    auto* monitors = reinterpret_cast<std::vector<DisplayMonitorInfo>*>(lParam);
+    if (!monitors)
+    {
+        return TRUE;
+    }
+
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info))
+    {
+        return TRUE;
+    }
+
+    DisplayMonitorInfo monitorInfo{};
+    monitorInfo.handle = monitor;
+    monitorInfo.deviceName = info.szDevice;
+    monitorInfo.bounds = info.rcMonitor;
+    monitorInfo.isPrimary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+    const int width = static_cast<int>(info.rcMonitor.right - info.rcMonitor.left);
+    const int height = static_cast<int>(info.rcMonitor.bottom - info.rcMonitor.top);
+    std::wostringstream label;
+    label << info.szDevice << L" (" << width << L"x" << height << L")";
+    if (monitorInfo.isPrimary)
+    {
+        label << L" [Primary]";
+    }
+    monitorInfo.displayName = label.str();
+
+    monitors->push_back(std::move(monitorInfo));
+    return TRUE;
+}
+
+void RefreshDiscoveredMonitors()
+{
+    g_app.discoveredMonitors.clear();
+    EnumDisplayMonitors(nullptr, nullptr, CollectMonitorInfoProc, reinterpret_cast<LPARAM>(&g_app.discoveredMonitors));
+}
+
 void RefreshDiscoveredAdaptersForUi()
 {
     const DWORD defaultIfIndex = GetDefaultRouteIfIndex();
@@ -1114,6 +1163,144 @@ void SendCodeRedBroadcast()
     WriteLogLine(okLog.str());
 }
 
+int GetCurrentDayKey()
+{
+    SYSTEMTIME localTime{};
+    GetLocalTime(&localTime);
+    return localTime.wYear * 10000 + localTime.wMonth * 100 + localTime.wDay;
+}
+
+std::wstring FormatElapsedHms(ULONGLONG elapsedMs)
+{
+    const ULONGLONG totalSeconds = elapsedMs / 1000ULL;
+    const ULONGLONG hours = totalSeconds / 3600ULL;
+    const ULONGLONG minutes = (totalSeconds / 60ULL) % 60ULL;
+    const ULONGLONG seconds = totalSeconds % 60ULL;
+
+    wchar_t buffer[16]{};
+    swprintf_s(
+        buffer,
+        L"%02llu:%02llu:%02llu",
+        static_cast<unsigned long long>(hours),
+        static_cast<unsigned long long>(minutes),
+        static_cast<unsigned long long>(seconds));
+    return buffer;
+}
+
+void CaptureGlobalInputBaseline()
+{
+    GetCursorPos(&g_app.inputBaselineCursor);
+    for (int i = 0; i < 256; ++i)
+    {
+        g_app.inputBaselineKeyDown[i] = (GetAsyncKeyState(i) & 0x8000) != 0;
+    }
+    g_app.hasInputBaseline = true;
+}
+
+void UpdateWorkTimeWidget()
+{
+    if (!g_app.workTimeLabel || !IsWindow(g_app.workTimeLabel))
+    {
+        return;
+    }
+
+    ULONGLONG elapsedMs = g_app.workAccumulatedMs;
+    if (g_app.workTimeRunning)
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (now > g_app.workLastTick)
+        {
+            elapsedMs += (now - g_app.workLastTick);
+        }
+    }
+
+    const std::wstring text = FormatElapsedHms(elapsedMs);
+    SetWindowTextW(g_app.workTimeLabel, text.c_str());
+}
+
+void PauseWorkTimeTracking()
+{
+    if (!g_app.workTimeRunning)
+    {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (now > g_app.workLastTick)
+    {
+        g_app.workAccumulatedMs += (now - g_app.workLastTick);
+    }
+    g_app.workLastTick = now;
+    g_app.workTimeRunning = false;
+    UpdateWorkTimeWidget();
+}
+
+void PollWorkTimeTracking()
+{
+    const int dayKey = GetCurrentDayKey();
+    if (g_app.workDayKey != dayKey)
+    {
+        g_app.workDayKey = dayKey;
+        g_app.workAccumulatedMs = 0;
+        g_app.workTimeRunning = false;
+        g_app.workLastTick = GetTickCount64();
+        CaptureGlobalInputBaseline();
+        UpdateWorkTimeWidget();
+        return;
+    }
+
+    if (!g_app.hasInputBaseline)
+    {
+        CaptureGlobalInputBaseline();
+        g_app.workLastTick = GetTickCount64();
+        UpdateWorkTimeWidget();
+        return;
+    }
+
+    bool inputTriggered = false;
+    POINT currentCursor{};
+    GetCursorPos(&currentCursor);
+    if (currentCursor.x != g_app.inputBaselineCursor.x || currentCursor.y != g_app.inputBaselineCursor.y)
+    {
+        inputTriggered = true;
+    }
+
+    for (int i = 0; i < 256 && !inputTriggered; ++i)
+    {
+        const bool keyDown = (GetAsyncKeyState(i) & 0x8000) != 0;
+        if (keyDown && !g_app.inputBaselineKeyDown[i])
+        {
+            inputTriggered = true;
+        }
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (g_app.waitingDismissInput)
+    {
+        PauseWorkTimeTracking();
+    }
+    else if (!g_app.workTimeRunning && inputTriggered)
+    {
+        g_app.workTimeRunning = true;
+        g_app.workLastTick = now;
+    }
+    else if (g_app.workTimeRunning)
+    {
+        if (now > g_app.workLastTick)
+        {
+            g_app.workAccumulatedMs += (now - g_app.workLastTick);
+        }
+        g_app.workLastTick = now;
+    }
+
+    g_app.inputBaselineCursor = currentCursor;
+    for (int i = 0; i < 256; ++i)
+    {
+        g_app.inputBaselineKeyDown[i] = (GetAsyncKeyState(i) & 0x8000) != 0;
+    }
+    UpdateWorkTimeWidget();
+}
+
 void PollCodeRedBroadcast()
 {
     if (g_app.broadcastSocket == INVALID_SOCKET)
@@ -1161,19 +1348,53 @@ LRESULT CALLBACK BroadcastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     switch (msg)
     {
     case WM_CREATE:
+    {
+        g_app.workTimeLabel = CreateWindowW(
+            L"STATIC",
+            L"00:00:00",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | SS_CENTER | SS_CENTERIMAGE,
+            0,
+            0,
+            90,
+            30,
+            hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WORKTIME_LABEL)),
+            g_app.instance,
+            nullptr);
         CreateWindowW(
             L"BUTTON",
             L"Code Red",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             0,
-            0,
+            34,
             90,
             30,
             hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BROADCAST_BUTTON)),
             g_app.instance,
             nullptr);
+
+        g_app.workTimeFont = CreateFontW(
+            -14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            FF_MODERN, L"Consolas");
+        g_app.broadcastButtonFont = CreateFontW(
+            -14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            FF_DONTCARE, L"Segoe UI");
+
+        if (g_app.workTimeLabel && g_app.workTimeFont)
+        {
+            SendMessageW(g_app.workTimeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.workTimeFont), TRUE);
+        }
+        HWND button = GetDlgItem(hwnd, IDC_BROADCAST_BUTTON);
+        if (button && g_app.broadcastButtonFont)
+        {
+            SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.broadcastButtonFont), TRUE);
+        }
+        UpdateWorkTimeWidget();
         return 0;
+    }
     case WM_COMMAND:
         if (LOWORD(wParam) == IDC_BROADCAST_BUTTON)
         {
@@ -1182,6 +1403,9 @@ LRESULT CALLBACK BroadcastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         }
         break;
+    case WM_DESTROY:
+        g_app.workTimeLabel = nullptr;
+        return 0;
     default:
         break;
     }
@@ -1198,7 +1422,7 @@ void RepositionBroadcastWindow()
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     const int width = 90;
-    const int height = 30;
+    const int height = 64;
     const int x = workArea.right - width - 12;
     const int y = workArea.bottom - height - 12;
     SetWindowPos(g_app.broadcastWindow, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
@@ -1214,7 +1438,7 @@ void CreateBroadcastWindow()
         0,
         0,
         90,
-        30,
+        64,
         nullptr,
         nullptr,
         g_app.instance,
@@ -1257,6 +1481,7 @@ void BeginDismissWait()
     g_app.waitingDismissInput = true;
     KillTimer(g_app.mainWindow, kOverlayAnimationTimerId);
     UpdateOverlayAlpha(255);
+    PauseWorkTimeTracking();
     CaptureDismissInputBaseline();
     SetTimer(g_app.mainWindow, kDismissWaitTimerId, 40, nullptr);
 }
@@ -1341,7 +1566,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GradientFill(hdc, vertices, 2, &gradientRect, 1, GRADIENT_FILL_RECT_V);
 
         SetBkMode(hdc, TRANSPARENT);
-        const COLORREF textColor = data ? data->textColor : PickReadableTextColor(topColor, bottomColor);
+        const COLORREF textColor = data ? data->textColor : g_app.config.textColor;
         SetTextColor(hdc, textColor);
 
         const int height = rect.bottom - rect.top;
@@ -1534,6 +1759,28 @@ BOOL CALLBACK CreateOverlayForMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM)
     return TRUE;
 }
 
+BOOL CALLBACK CreateCodeRedOverlayForSelectedMonitor(HMONITOR monitor, HDC hdc, LPRECT rect, LPARAM lParam)
+{
+    const auto* selectedMonitorId = reinterpret_cast<const std::wstring*>(lParam);
+    if (!selectedMonitorId || selectedMonitorId->empty())
+    {
+        return CreateOverlayForMonitor(monitor, hdc, rect, lParam);
+    }
+
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info))
+    {
+        return TRUE;
+    }
+
+    if (*selectedMonitorId == info.szDevice)
+    {
+        return CreateOverlayForMonitor(monitor, hdc, rect, lParam);
+    }
+    return TRUE;
+}
+
 bool ShowReminderNow(bool codeRedMode)
 {
     g_app.activeCodeRed = codeRedMode;
@@ -1545,7 +1792,7 @@ bool ShowReminderNow(bool codeRedMode)
         g_app.activeVisual.chineseFontName = g_app.config.chineseFontName;
         g_app.activeVisual.englishFontName = g_app.config.englishFontName;
         g_app.activeVisual.fontSizePercent = g_app.config.fontSizePercent;
-        g_app.activeVisual.textColor = PickReadableTextColor(kCodeRedTop, kCodeRedBottom);
+        g_app.activeVisual.textColor = RGB(0, 0, 0);
     }
     else
     {
@@ -1555,7 +1802,7 @@ bool ShowReminderNow(bool codeRedMode)
         g_app.activeVisual.chineseFontName = g_app.config.chineseFontName;
         g_app.activeVisual.englishFontName = g_app.config.englishFontName;
         g_app.activeVisual.fontSizePercent = g_app.config.fontSizePercent;
-        g_app.activeVisual.textColor = PickReadableTextColor(g_app.config.gradientTop, g_app.config.gradientBottom);
+        g_app.activeVisual.textColor = g_app.config.textColor;
     }
 
     std::ostringstream visualLog;
@@ -1573,7 +1820,18 @@ bool ShowReminderNow(bool codeRedMode)
     }
 
     g_app.overlays.clear();
-    EnumDisplayMonitors(nullptr, nullptr, CreateOverlayForMonitor, 0);
+    if (codeRedMode && !g_app.config.codeRedMonitorId.empty())
+    {
+        EnumDisplayMonitors(nullptr, nullptr, CreateCodeRedOverlayForSelectedMonitor, reinterpret_cast<LPARAM>(&g_app.config.codeRedMonitorId));
+        if (g_app.overlays.empty())
+        {
+            EnumDisplayMonitors(nullptr, nullptr, CreateOverlayForMonitor, 0);
+        }
+    }
+    else
+    {
+        EnumDisplayMonitors(nullptr, nullptr, CreateOverlayForMonitor, 0);
+    }
     if (g_app.overlays.empty())
     {
         MessageBoxW(g_app.mainWindow, L"\u672a\u627e\u5230\u53ef\u7528\u663e\u793a\u5668\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
@@ -1845,6 +2103,38 @@ void PopulateFontControls(HWND hwnd, const ReminderConfig& config)
     }
 }
 
+void PopulateCodeRedMonitorControl(HWND hwnd, const ReminderConfig& config)
+{
+    HWND monitorCombo = GetDlgItem(hwnd, IDC_CODERED_MONITOR_COMBO);
+    if (!monitorCombo)
+    {
+        return;
+    }
+
+    SendMessageW(monitorCombo, CB_RESETCONTENT, 0, 0);
+    const LRESULT allIndex = SendMessageW(
+        monitorCombo,
+        CB_ADDSTRING,
+        0,
+        reinterpret_cast<LPARAM>(L"\u6240\u6709\u663e\u793a\u5668\uff08\u9ed8\u8ba4\uff09"));
+    int selectedIndex = (config.codeRedMonitorId.empty() ? static_cast<int>(allIndex) : -1);
+
+    for (size_t i = 0; i < g_app.discoveredMonitors.size(); ++i)
+    {
+        const LRESULT index = SendMessageW(monitorCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g_app.discoveredMonitors[i].displayName.c_str()));
+        if (g_app.discoveredMonitors[i].deviceName == config.codeRedMonitorId)
+        {
+            selectedIndex = static_cast<int>(index);
+        }
+    }
+
+    if (selectedIndex < 0)
+    {
+        selectedIndex = 0;
+    }
+    SendMessageW(monitorCombo, CB_SETCURSEL, selectedIndex, 0);
+}
+
 void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
 {
     SetDlgItemInt(hwnd, IDC_INTERVAL_EDIT, config.intervalMinutes, FALSE);
@@ -1857,9 +2147,12 @@ void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
     SetDlgItemTextW(hwnd, IDC_MESSAGE_EDIT, config.message.c_str());
     SetDlgItemTextW(hwnd, IDC_TOP_COLOR_BUTTON, ColorToHex(config.gradientTop).c_str());
     SetDlgItemTextW(hwnd, IDC_BOTTOM_COLOR_BUTTON, ColorToHex(config.gradientBottom).c_str());
+    SetDlgItemTextW(hwnd, IDC_TEXT_COLOR_BUTTON, ColorToHex(config.textColor).c_str());
     InvalidateRect(GetDlgItem(hwnd, IDC_TOP_COLOR_PREVIEW), nullptr, TRUE);
     InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
+    InvalidateRect(GetDlgItem(hwnd, IDC_TEXT_COLOR_PREVIEW), nullptr, TRUE);
     PopulateFontControls(hwnd, config);
+    PopulateCodeRedMonitorControl(hwnd, config);
     PopulateAdapterControls(hwnd, config);
 }
 
@@ -1898,33 +2191,40 @@ void CreateSettingsControls(HWND hwnd)
     CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u6b21\u6570", labelStyle, 20, 324, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(L"EDIT", L"", editStyle, 270, 320, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_COUNT_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 362, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 358, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u663e\u793a\u5c4f\u5e55", labelStyle, 20, 362, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 358, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_MONITOR_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 400, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 396, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 400, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 396, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 438, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 434, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 434, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 438, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 434, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 476, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 472, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 472, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 476, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 472, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 472, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 514, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 510, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 510, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 510, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 510, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 514, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 510, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 510, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 548, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u6587\u5b57\u989c\u8272", labelStyle, 20, 552, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 548, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 548, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_COLOR_PREVIEW)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 590, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 586, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 586, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 586, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 586, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 624, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(
         L"EDIT",
         L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
         20,
-        574,
+        650,
         370,
         95,
         hwnd,
@@ -1932,9 +2232,9 @@ void CreateSettingsControls(HWND hwnd)
         g_app.instance,
         nullptr);
 
-    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 682, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 682, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 682, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 758, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 758, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 758, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
 }
 
 bool ChooseConfigColor(HWND owner, COLORREF& color)
@@ -2023,6 +2323,38 @@ bool ReadSettingsFromControls(HWND hwnd, ReminderConfig& config)
     config.codeRedFlashCount = static_cast<int>(codeRedFlashCount);
     config.fontSizePercent = static_cast<int>(fontSizePercent);
     config.message = message;
+    config.textColor = config.textColor;
+
+    HWND codeRedMonitorCombo = GetDlgItem(hwnd, IDC_CODERED_MONITOR_COMBO);
+    const LRESULT codeRedMonitorIndex = codeRedMonitorCombo ? SendMessageW(codeRedMonitorCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
+    if (!codeRedMonitorCombo || codeRedMonitorIndex == CB_ERR)
+    {
+        MessageBoxW(hwnd, L"\u8bf7\u9009\u62e9 Code Red \u663e\u793a\u5c4f\u5e55\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (codeRedMonitorIndex <= 0)
+    {
+        config.codeRedMonitorId.clear();
+    }
+    else
+    {
+        const size_t monitorVectorIndex = static_cast<size_t>(codeRedMonitorIndex - 1);
+        if (monitorVectorIndex >= g_app.discoveredMonitors.size())
+        {
+            MessageBoxW(hwnd, L"Code Red \u663e\u793a\u5c4f\u5e55\u9009\u62e9\u65e0\u6548\uff0c\u8bf7\u91cd\u8bd5\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        config.codeRedMonitorId = g_app.discoveredMonitors[monitorVectorIndex].deviceName;
+    }
+
+    std::wstring textColorText(32, L'\0');
+    const int textColorLength = GetDlgItemTextW(hwnd, IDC_TEXT_COLOR_BUTTON, textColorText.data(), static_cast<int>(textColorText.size()));
+    textColorText.resize(std::max(textColorLength, 0));
+    if (!ParseColor(textColorText, config.textColor))
+    {
+        MessageBoxW(hwnd, L"\u6587\u5b57\u989c\u8272\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
 
     HWND zhFontCombo = GetDlgItem(hwnd, IDC_CHINESE_FONT_COMBO);
     HWND enFontCombo = GetDlgItem(hwnd, IDC_ENGLISH_FONT_COMBO);
@@ -2102,6 +2434,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_CREATE:
     {
         RefreshDiscoveredAdaptersForUi();
+        RefreshDiscoveredMonitors();
         CreateSettingsControls(hwnd);
         PopulateSettingsControls(hwnd, g_app.config);
         HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -2133,6 +2466,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             {
                 SetDlgItemTextW(hwnd, IDC_BOTTOM_COLOR_BUTTON, ColorToHex(state->editingConfig.gradientBottom).c_str());
                 InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
+            }
+            return 0;
+        case IDC_TEXT_COLOR_BUTTON:
+            if (ChooseConfigColor(hwnd, state->editingConfig.textColor))
+            {
+                SetDlgItemTextW(hwnd, IDC_TEXT_COLOR_BUTTON, ColorToHex(state->editingConfig.textColor).c_str());
+                InvalidateRect(GetDlgItem(hwnd, IDC_TEXT_COLOR_PREVIEW), nullptr, TRUE);
             }
             return 0;
         case IDC_PRESET_GREEN:
@@ -2185,14 +2525,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     {
         auto* drawItem = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         auto* state = reinterpret_cast<SettingsWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (!state || (drawItem->CtlID != IDC_TOP_COLOR_PREVIEW && drawItem->CtlID != IDC_BOTTOM_COLOR_PREVIEW))
+        if (!state || (drawItem->CtlID != IDC_TOP_COLOR_PREVIEW && drawItem->CtlID != IDC_BOTTOM_COLOR_PREVIEW && drawItem->CtlID != IDC_TEXT_COLOR_PREVIEW))
         {
             break;
         }
 
-        const COLORREF color = (drawItem->CtlID == IDC_TOP_COLOR_PREVIEW)
-            ? state->editingConfig.gradientTop
-            : state->editingConfig.gradientBottom;
+        COLORREF color = state->editingConfig.gradientBottom;
+        if (drawItem->CtlID == IDC_TOP_COLOR_PREVIEW)
+        {
+            color = state->editingConfig.gradientTop;
+        }
+        else if (drawItem->CtlID == IDC_TEXT_COLOR_PREVIEW)
+        {
+            color = state->editingConfig.textColor;
+        }
 
         HBRUSH brush = CreateSolidBrush(color);
         FillRect(drawItem->hDC, &drawItem->rcItem, brush);
@@ -2235,7 +2581,7 @@ void OpenSettingsWindow()
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         430,
-        840,
+        920,
         nullptr,
         nullptr,
         g_app.instance,
@@ -2257,7 +2603,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         AddTrayIcon();
         SetTimer(hwnd, kScheduleTimerId, kCheckIntervalMs, nullptr);
         SetTimer(hwnd, kBroadcastPollTimerId, kBroadcastPollMs, nullptr);
+        SetTimer(hwnd, kWorkTimeTimerId, 1000, nullptr);
         CreateBroadcastWindow();
+        PollWorkTimeTracking();
         return 0;
     case WM_TIMER:
         if (wParam == kScheduleTimerId)
@@ -2267,6 +2615,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         else if (wParam == kBroadcastPollTimerId)
         {
             PollCodeRedBroadcast();
+        }
+        else if (wParam == kWorkTimeTimerId)
+        {
+            PollWorkTimeTracking();
         }
         else if (wParam == kOverlayAnimationTimerId)
         {
@@ -2313,11 +2665,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         KillTimer(hwnd, kScheduleTimerId);
         KillTimer(hwnd, kBroadcastPollTimerId);
+        KillTimer(hwnd, kWorkTimeTimerId);
         DestroyOverlayWindows();
         RemoveTrayIcon();
         if (g_app.broadcastWindow && IsWindow(g_app.broadcastWindow))
         {
             DestroyWindow(g_app.broadcastWindow);
+        }
+        if (g_app.broadcastButtonFont)
+        {
+            DeleteObject(g_app.broadcastButtonFont);
+            g_app.broadcastButtonFont = nullptr;
+        }
+        if (g_app.workTimeFont)
+        {
+            DeleteObject(g_app.workTimeFont);
+            g_app.workTimeFont = nullptr;
         }
         CloseBroadcastSocket();
         if (g_app.settingsWindow && IsWindow(g_app.settingsWindow))
@@ -2406,7 +2769,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         g_app.config.message,
         g_app.config.gradientTop,
         g_app.config.gradientBottom,
-        PickReadableTextColor(g_app.config.gradientTop, g_app.config.gradientBottom),
+        g_app.config.textColor,
         g_app.config.chineseFontName,
         g_app.config.englishFontName,
         g_app.config.fontSizePercent };
