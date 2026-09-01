@@ -2,10 +2,12 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
+#include <d2d1.h>
 #include "resource.h"
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,8 @@
 
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Iphlpapi.lib")
+#pragma comment(lib, "Winmm.lib")
+#pragma comment(lib, "d2d1.lib")
 
 namespace
 {
@@ -71,6 +75,7 @@ constexpr int IDC_ENGLISH_FONT_COMBO = 50023;
 constexpr int IDC_FONT_SIZE_EDIT = 50024;
 constexpr int IDC_CODERED_MONITOR_COMBO = 50025;
 constexpr int IDC_WORKTIME_LABEL = 50026;
+constexpr int IDC_EFFECT_COMBO = 50029;
 
 constexpr u_short kBroadcastPort = 41041;
 constexpr int kBroadcastPollMs = 150;
@@ -78,6 +83,62 @@ constexpr wchar_t kCodeRedMessage[] = L"Code Red";
 constexpr COLORREF kCodeRedTop = RGB(190, 20, 20);
 constexpr COLORREF kCodeRedBottom = RGB(80, 0, 0);
 constexpr char kCodeRedPacket[] = "REMINDERAPP_CODE_RED_V1";
+
+enum class WeatherEffect
+{
+    None,
+    Snow,
+    Rain
+};
+
+struct SnowPhysicsConfig
+{
+    int columnWidth = 3;
+    double spawnRatePerPixel = 0.11;
+    double spawnRateMin = 28.0;
+    double spawnRateMax = 150.0;
+    size_t maxActiveSnowflakes = 900;
+    float snowflakeMinSpeed = 30.0f;
+    float snowflakeSpeedRange = 38.0f;
+    float snowflakeMinGravity = 8.0f;
+    float snowflakeGravityRange = 12.0f;
+    float snowflakeDriftMin = -5.0f;
+    float snowflakeDriftMax = 5.0f;
+    int snowflakeMinRadius = 2;
+    int snowflakeRadiusRange = 3;
+    int bottomRelaxSlope = 2;
+    int textRelaxSlope = 4;
+    int textStaticFrictionSlope = 7;
+    int textFlowDepthThreshold = 6;
+    int chunkReleaseTrigger = 12;
+    int chunkReleaseMinDepth = 9;
+    int chunkReleaseMinColumns = 3;
+    int chunkReleaseMax = 10;
+    int chunkMinWeight = 4;
+    int chunkMaxWeight = 7;
+    int chunkCooldownFrames = 36;
+    int chunkCooldownJitter = 22;
+    float chunkReleaseRandomness = 4.0f;
+    float chunkInitialSpeed = 86.0f;
+    float chunkSpeedFactor = 4.0f;
+    float chunkGravity = 260.0f;
+    float chunkMaxSpeed = 420.0f;
+    float chunkDriftBase = 0.45f;
+    float chunkDriftJitter = 0.20f;
+    float chunkDriftDamping = 0.985f;
+    float textInstabilityDecay = 0.22f;
+    float textInstabilityCenterGain = 0.14f;
+    float textInstabilitySideGain = 0.05f;
+    float textInstabilityChunkGain = 0.10f;
+    float textLoosenessGrow = 0.24f;
+    float textLoosenessDecay = 0.10f;
+    float textFractureGrow = 0.18f;
+    float textFractureDecay = 0.08f;
+    float textLoosenessThreshold = 1.4f;
+    float textFractureThreshold = 1.1f;
+};
+
+constexpr SnowPhysicsConfig kSnowPhysics{};
 
 struct ReminderConfig
 {
@@ -88,8 +149,8 @@ struct ReminderConfig
     int codeRedFlashCycleMs = 60;
     int codeRedFlashCount = 6;
     int fontSizePercent = 100;
-    COLORREF gradientTop = RGB(60, 169, 94);
-    COLORREF gradientBottom = RGB(18, 75, 42);
+    COLORREF gradientTop = RGB(74, 145, 226);
+    COLORREF gradientBottom = RGB(27, 67, 120);
     COLORREF textColor = RGB(255, 255, 255);
     std::wstring chineseFontName = L"Microsoft YaHei";
     std::wstring englishFontName = L"Times New Roman";
@@ -97,10 +158,68 @@ struct ReminderConfig
     std::wstring codeRedMonitorId;
     bool networkAutoSelect = true;
     std::wstring manualAdapterId;
+    WeatherEffect weatherEffect = WeatherEffect::Rain;
 };
 
 struct OverlayWindowData
 {
+    enum class SnowflakeState
+    {
+        Falling,
+        Sliding
+    };
+
+    enum class SnowflakeSource
+    {
+        Sky,
+        TextSlide
+    };
+
+    struct Snowflake
+    {
+        struct ChunkLobe
+        {
+            float offsetX = 0.0f;
+            float offsetY = 0.0f;
+            float radiusX = 4.0f;
+            float radiusY = 3.0f;
+            float opacity = 1.0f;
+        };
+
+        float x = 0.0f;
+        float y = 0.0f;
+        float speed = 0.0f;
+        float accelerationY = 0.0f;
+        float drift = 0.0f;
+        int radius = 2;
+        int weight = 1;
+        float alpha = 1.0f;
+        float rotation = 0.0f;
+        float angularVelocity = 0.0f;
+        bool ignoreTextSurface = false;
+        int textIgnoreFrames = 0;
+        float textIgnoreUntilY = -1.0f;
+        std::vector<int> profile;
+        std::vector<ChunkLobe> lobes;
+        SnowflakeState state = SnowflakeState::Falling;
+        SnowflakeSource source = SnowflakeSource::Sky;
+    };
+
+    struct RainDrop
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float length = 10.0f;
+        int weight = 1;
+        float alpha = 0.8f;
+        bool ignoreTextSurface = false;
+        float textIgnoreUntilY = -1.0f;
+        bool fromFlow = false;
+        std::vector<int> profile;
+    };
+
     std::wstring message;
     COLORREF gradientTop;
     COLORREF gradientBottom;
@@ -108,13 +227,42 @@ struct OverlayWindowData
     std::wstring chineseFontName;
     std::wstring englishFontName;
     int fontSizePercent;
+    bool snowEnabled = false;
+    bool rainEnabled = false;
+    int snowColumnWidth = kSnowPhysics.columnWidth;
+    uint32_t snowSeed = 0;
+    ULONGLONG lastSnowUpdateTick = 0;
+    double snowSpawnAccumulator = 0.0;
+    bool snowTextSurfaceReady = false;
+    int snowSurfaceWidth = 0;
+    int snowSurfaceHeight = 0;
+    std::vector<int> snowBottomDepth;
+    std::vector<int> snowTextDepth;
+    std::vector<int> snowTextTop;
+    std::vector<int> snowTextBottom;
+    std::vector<int> snowTextCapacity;
+    std::vector<int> snowTextSegment;
+    std::vector<int> snowTextAvalancheCooldown;
+    std::vector<std::vector<int>> snowTextLayerDepth;
+    std::vector<std::vector<int>> snowTextLayerTop;
+    std::vector<std::vector<int>> snowTextLayerBottom;
+    std::vector<std::vector<int>> snowTextLayerCapacity;
+    std::vector<std::vector<int>> snowTextLayerReleaseCooldown;
+    std::vector<std::vector<float>> snowTextLayerInstability;
+    std::vector<std::vector<float>> snowTextLayerLooseness;
+    std::vector<std::vector<float>> snowTextLayerFracture;
+    std::vector<Snowflake> snowflakes;
+    std::vector<int> rainBottomDepth;
+    std::vector<std::vector<int>> rainTextLayerDepth;
+    std::vector<std::vector<int>> rainTextLayerFlowCooldown;
+    std::vector<RainDrop> rainDrops;
 };
 
 struct ReminderVisual
 {
     std::wstring message;
-    COLORREF gradientTop = RGB(60, 169, 94);
-    COLORREF gradientBottom = RGB(18, 75, 42);
+    COLORREF gradientTop = RGB(74, 145, 226);
+    COLORREF gradientBottom = RGB(27, 67, 120);
     COLORREF textColor = RGB(255, 255, 255);
     std::wstring chineseFontName = L"Microsoft YaHei";
     std::wstring englishFontName = L"Times New Roman";
@@ -172,6 +320,7 @@ struct AppState
     long long lastTriggeredSlot = -1;
     bool isShowingReminder = false;
     bool waitingDismissInput = false;
+    bool overlayStartEscapeDown = false;
     POINT dismissStartCursor{};
     bool dismissStartKeyDown[256]{};
     ReminderVisual activeVisual;
@@ -191,10 +340,28 @@ struct AppState
     ULONGLONG workAccumulatedMs = 0;
     ULONGLONG workLastTick = 0;
     int workDayKey = 0;
+    bool highResolutionTimerEnabled = false;
+    ID2D1Factory* d2dFactory = nullptr;
+    ID2D1DCRenderTarget* snowRenderTarget = nullptr;
+    ID2D1SolidColorBrush* snowBrush = nullptr;
+    ID2D1SolidColorBrush* flakeBrush = nullptr;
+    ID2D1SolidColorBrush* rainBrush = nullptr;
+    ID2D1SolidColorBrush* rainDropBrush = nullptr;
     COLORREF customColors[16]{};
 } g_app;
 
 std::wstring ColorToHex(COLORREF color);
+std::wstring WeatherEffectToString(WeatherEffect effect);
+
+template <typename T>
+void SafeRelease(T*& ptr)
+{
+    if (ptr)
+    {
+        ptr->Release();
+        ptr = nullptr;
+    }
+}
 
 std::wstring Trim(const std::wstring& value)
 {
@@ -290,6 +457,7 @@ void LogConfigSnapshot(const char* stage)
         << " code_red_flash_count=" << g_app.config.codeRedFlashCount
         << " font_size_percent=" << g_app.config.fontSizePercent
         << " code_red_monitor_id=" << SanitizeLogText(WideToUtf8(g_app.config.codeRedMonitorId))
+        << " weather_effect=" << SanitizeLogText(WideToUtf8(WeatherEffectToString(g_app.config.weatherEffect)))
         << " adapter_mode=" << (g_app.config.networkAutoSelect ? "auto" : "manual")
         << " adapter_id=" << SanitizeLogText(WideToUtf8(g_app.config.manualAdapterId))
         << " top_color=" << SanitizeLogText(WideToUtf8(ColorToHex(g_app.config.gradientTop)))
@@ -383,6 +551,33 @@ bool ParseColor(const std::wstring& value, COLORREF& color)
     return true;
 }
 
+std::wstring WeatherEffectToString(WeatherEffect effect)
+{
+    switch (effect)
+    {
+    case WeatherEffect::Snow:
+        return L"snow";
+    case WeatherEffect::Rain:
+        return L"rain";
+    default:
+        return L"none";
+    }
+}
+
+WeatherEffect ParseWeatherEffect(const std::wstring& value)
+{
+    const std::wstring lowered = Trim(value);
+    if (lowered == L"snow")
+    {
+        return WeatherEffect::Snow;
+    }
+    if (lowered == L"rain")
+    {
+        return WeatherEffect::Rain;
+    }
+    return WeatherEffect::None;
+}
+
 const std::vector<std::wstring>& GetChineseFonts()
 {
     static const std::vector<std::wstring> fonts = {
@@ -442,9 +637,12 @@ void WriteDefaultConfigFile(const std::wstring& path)
         L"flash_cycle_ms=60\n"
         L"flash_count=6\n"
         L"\n"
+        L"[weather]\n"
+        L"effect=rain\n"
+        L"\n"
         L"[display]\n"
-        L"top_color=#3CA95E\n"
-        L"bottom_color=#124B2A\n"
+        L"top_color=#4A91E2\n"
+        L"bottom_color=#1B4378\n"
         L"text_color=#FFFFFF\n"
         L"chinese_font_name=Microsoft YaHei\n"
         L"english_font_name=Times New Roman\n"
@@ -542,6 +740,10 @@ ReminderConfig LoadConfigFile(const std::wstring& path)
             else if (section == L"code_red" && key == L"flash_count")
             {
                 config.codeRedFlashCount = std::stoi(value);
+            }
+            else if (section == L"weather" && key == L"effect")
+            {
+                config.weatherEffect = ParseWeatherEffect(value);
             }
             else if (section == L"display" && key == L"message")
             {
@@ -642,6 +844,8 @@ void SaveConfigFile(const std::wstring& path, const ReminderConfig& config)
         << L"[code_red]\n"
         << L"flash_cycle_ms=" << config.codeRedFlashCycleMs << L"\n"
         << L"flash_count=" << config.codeRedFlashCount << L"\n\n"
+        << L"[weather]\n"
+        << L"effect=" << WeatherEffectToString(config.weatherEffect) << L"\n\n"
         << L"[display]\n"
         << L"top_color=" << ColorToHex(config.gradientTop) << L"\n"
         << L"bottom_color=" << ColorToHex(config.gradientBottom) << L"\n"
@@ -1467,6 +1671,1368 @@ void UpdateOverlayAlpha(BYTE alpha)
     }
 }
 
+RECT GetOverlayTextRect(const RECT& rect)
+{
+    RECT textRect{
+        rect.left + (rect.right - rect.left) / 10,
+        rect.top + (rect.bottom - rect.top) / 4,
+        rect.right - (rect.right - rect.left) / 10,
+        rect.bottom - (rect.bottom - rect.top) / 4
+    };
+    return textRect;
+}
+
+float NextSnowRandom(OverlayWindowData* data)
+{
+    data->snowSeed = data->snowSeed * 1664525u + 1013904223u;
+    return static_cast<float>(data->snowSeed & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+}
+
+void AddSnowDepthSpread(std::vector<int>& depths, const std::vector<int>* surfaceMask, int centerColumn, int amount, bool wideSpread)
+{
+    if (depths.empty() || amount <= 0)
+    {
+        return;
+    }
+
+    std::vector<int> candidateColumns;
+    candidateColumns.reserve(wideSpread ? 5 : 3);
+    for (int offset = (wideSpread ? -2 : -1); offset <= (wideSpread ? 2 : 1); ++offset)
+    {
+        const int column = centerColumn + offset;
+        if (column < 0 || column >= static_cast<int>(depths.size()))
+        {
+            continue;
+        }
+        if (surfaceMask && ((*surfaceMask)[static_cast<size_t>(column)] < 0))
+        {
+            continue;
+        }
+        candidateColumns.push_back(column);
+    }
+
+    if (candidateColumns.empty())
+    {
+        return;
+    }
+
+    static const int kWidePriority[] = { 0, -1, 1, -2, 2 };
+    static const int kNarrowPriority[] = { 0, -1, 1 };
+    const int* priority = wideSpread ? kWidePriority : kNarrowPriority;
+    const int priorityCount = wideSpread ? 5 : 3;
+
+    int remaining = amount;
+    while (remaining > 0)
+    {
+        bool placed = false;
+        for (int i = 0; i < priorityCount && remaining > 0; ++i)
+        {
+            const int column = centerColumn + priority[i];
+            if (column < 0 || column >= static_cast<int>(depths.size()))
+            {
+                continue;
+            }
+            if (surfaceMask && ((*surfaceMask)[static_cast<size_t>(column)] < 0))
+            {
+                continue;
+            }
+            ++depths[static_cast<size_t>(column)];
+            --remaining;
+            placed = true;
+        }
+        if (!placed)
+        {
+            break;
+        }
+    }
+}
+
+void AddSoftSnowToTextLayer(std::vector<int>& depths, const std::vector<int>& supportMask, int centerColumn, int amount)
+{
+    if (depths.empty() || supportMask.empty() || amount <= 0)
+    {
+        return;
+    }
+
+    static const int offsets[] = { 0, -1, 1, -2, 2, -3, 3 };
+    static const float weights[] = { 1.00f, 0.82f, 0.82f, 0.48f, 0.48f, 0.20f, 0.20f };
+    float remaining = static_cast<float>(amount);
+
+    for (size_t i = 0; i < std::size(offsets); ++i)
+    {
+        const int column = centerColumn + offsets[i];
+        if (column < 0 || column >= static_cast<int>(depths.size()))
+        {
+            continue;
+        }
+        if (supportMask[static_cast<size_t>(column)] < 0)
+        {
+            continue;
+        }
+
+        int deposit = static_cast<int>(std::floor(weights[i] * static_cast<float>(amount) * 0.55f));
+        if (offsets[i] == 0)
+        {
+            deposit = std::max(1, deposit);
+        }
+        deposit = std::min(deposit, static_cast<int>(std::ceil(remaining)));
+        if (deposit <= 0)
+        {
+            continue;
+        }
+        depths[static_cast<size_t>(column)] += deposit;
+        remaining -= static_cast<float>(deposit);
+        if (remaining <= 0.0f)
+        {
+            break;
+        }
+    }
+
+    while (remaining > 0.0f)
+    {
+        bool placed = false;
+        for (int offset : offsets)
+        {
+            const int column = centerColumn + offset;
+            if (column < 0 || column >= static_cast<int>(depths.size()))
+            {
+                continue;
+            }
+            if (supportMask[static_cast<size_t>(column)] < 0)
+            {
+                continue;
+            }
+            ++depths[static_cast<size_t>(column)];
+            remaining -= 1.0f;
+            placed = true;
+            if (remaining <= 0.0f)
+            {
+                break;
+            }
+        }
+        if (!placed)
+        {
+            break;
+        }
+    }
+}
+
+void RelaxSnowDepths(std::vector<int>& depths, int maxStepDifference, bool flattenEdges)
+{
+    if (depths.size() < 2)
+    {
+        return;
+    }
+
+    const int passCount = flattenEdges ? 2 : 1;
+    for (int pass = 0; pass < passCount; ++pass)
+    {
+        bool changed = false;
+        for (size_t i = 1; i < depths.size(); ++i)
+        {
+            if (depths[i] > depths[i - 1] + maxStepDifference)
+            {
+                --depths[i];
+                ++depths[i - 1];
+                changed = true;
+            }
+            else if (depths[i - 1] > depths[i] + maxStepDifference)
+            {
+                --depths[i - 1];
+                ++depths[i];
+                changed = true;
+            }
+        }
+        if (flattenEdges && depths.size() >= 2)
+        {
+            if (depths.front() > depths[1] + 1)
+            {
+                --depths.front();
+                ++depths[1];
+                changed = true;
+            }
+            if (depths.back() > depths[depths.size() - 2] + 1)
+            {
+                --depths.back();
+                ++depths[depths.size() - 2];
+                changed = true;
+            }
+        }
+        if (!changed)
+        {
+            break;
+        }
+    }
+}
+
+void RelaxTextSnowDepths(std::vector<int>& depths, const std::vector<int>& supportMask, std::vector<float>* instability)
+{
+    if (depths.size() < 2 || supportMask.size() != depths.size())
+    {
+        return;
+    }
+
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        bool changed = false;
+        for (size_t i = 1; i < depths.size(); ++i)
+        {
+            if (supportMask[i - 1] < 0 || supportMask[i] < 0)
+            {
+                continue;
+            }
+
+            const int diff = depths[i] - depths[i - 1];
+            const int absDiff = std::abs(diff);
+            const int localMinDepth = std::min(depths[i], depths[i - 1]);
+            const int frictionSlope =
+                kSnowPhysics.textStaticFrictionSlope + std::min(3, std::max(0, localMinDepth - kSnowPhysics.textFlowDepthThreshold) / 4);
+
+            if (absDiff <= frictionSlope)
+            {
+                continue;
+            }
+
+            const size_t donor = (diff > 0) ? i : (i - 1);
+            const size_t receiver = (diff > 0) ? (i - 1) : i;
+            const int available = std::max(0, depths[donor] - kSnowPhysics.textFlowDepthThreshold);
+            if (available <= 0)
+            {
+                continue;
+            }
+
+            const int moveAmount = std::min(2, std::min(available, std::max(1, (absDiff - frictionSlope) / 2)));
+            if (moveAmount <= 0)
+            {
+                continue;
+            }
+
+            depths[donor] -= moveAmount;
+            depths[receiver] += moveAmount;
+            if (instability && instability->size() == depths.size())
+            {
+                (*instability)[donor] = std::max(0.0f, (*instability)[donor] - 0.18f * static_cast<float>(moveAmount));
+                (*instability)[receiver] += 0.05f * static_cast<float>(moveAmount);
+            }
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            break;
+        }
+    }
+}
+
+std::vector<int> BuildSnowChunkProfile(int mass)
+{
+    const int columnCount = std::clamp(3 + mass / 3, 3, 7) | 1;
+    std::vector<int> profile(static_cast<size_t>(columnCount), 0);
+    const int center = columnCount / 2;
+    int remaining = std::max(3, mass);
+    while (remaining > 0)
+    {
+        for (int offset = 0; offset <= center && remaining > 0; ++offset)
+        {
+            const int left = center - offset;
+            const int right = center + offset;
+            ++profile[static_cast<size_t>(left)];
+            --remaining;
+            if (remaining > 0 && right != left)
+            {
+                ++profile[static_cast<size_t>(right)];
+                --remaining;
+            }
+        }
+    }
+    return profile;
+}
+
+std::vector<OverlayWindowData::Snowflake::ChunkLobe> BuildSnowChunkLobes(OverlayWindowData* data, int mass)
+{
+    std::vector<OverlayWindowData::Snowflake::ChunkLobe> lobes;
+    const int lobeCount = std::clamp(2 + mass / 2, 3, 6);
+    lobes.reserve(static_cast<size_t>(lobeCount));
+
+    const float spread = 3.4f + static_cast<float>(mass) * 0.85f;
+    for (int i = 0; i < lobeCount; ++i)
+    {
+        const float t = (lobeCount == 1) ? 0.5f : static_cast<float>(i) / static_cast<float>(lobeCount - 1);
+        OverlayWindowData::Snowflake::ChunkLobe lobe{};
+        lobe.offsetX = (t - 0.5f) * spread + (NextSnowRandom(data) - 0.5f) * 1.6f;
+        lobe.offsetY = -(NextSnowRandom(data) * 1.8f) - std::sin(t * 3.1415926f) * (0.8f + mass * 0.12f);
+        lobe.radiusX = 2.8f + NextSnowRandom(data) * (1.8f + mass * 0.16f);
+        lobe.radiusY = 2.2f + NextSnowRandom(data) * (1.4f + mass * 0.12f);
+        lobe.opacity = 0.72f + NextSnowRandom(data) * 0.18f;
+        lobes.push_back(lobe);
+    }
+
+    OverlayWindowData::Snowflake::ChunkLobe crown{};
+    crown.offsetX = (NextSnowRandom(data) - 0.5f) * 1.6f;
+    crown.offsetY = -(2.0f + NextSnowRandom(data) * (1.2f + mass * 0.18f));
+    crown.radiusX = 3.0f + NextSnowRandom(data) * (1.6f + mass * 0.14f);
+    crown.radiusY = 2.4f + NextSnowRandom(data) * (1.2f + mass * 0.10f);
+    crown.opacity = 0.85f;
+    lobes.push_back(crown);
+
+    return lobes;
+}
+
+float SmoothedSnowDepth(const std::vector<int>& values, int index)
+{
+    if (values.empty())
+    {
+        return 0.0f;
+    }
+
+    const int i0 = std::max(0, index - 2);
+    const int i1 = std::max(0, index - 1);
+    const int i2 = index;
+    const int i3 = std::min(static_cast<int>(values.size()) - 1, index + 1);
+    const int i4 = std::min(static_cast<int>(values.size()) - 1, index + 2);
+    const float weighted =
+        static_cast<float>(values[static_cast<size_t>(i0)]) * 0.10f +
+        static_cast<float>(values[static_cast<size_t>(i1)]) * 0.22f +
+        static_cast<float>(values[static_cast<size_t>(i2)]) * 0.36f +
+        static_cast<float>(values[static_cast<size_t>(i3)]) * 0.22f +
+        static_cast<float>(values[static_cast<size_t>(i4)]) * 0.10f;
+    return weighted;
+}
+
+void AddSmoothCurveToSink(ID2D1GeometrySink* sink, const std::vector<D2D1_POINT_2F>& points)
+{
+    if (!sink || points.size() < 2)
+    {
+        return;
+    }
+
+    if (points.size() == 2)
+    {
+        sink->AddLine(points[1]);
+        return;
+    }
+
+    for (size_t i = 0; i + 1 < points.size(); ++i)
+    {
+        const D2D1_POINT_2F& p0 = (i == 0) ? points[i] : points[i - 1];
+        const D2D1_POINT_2F& p1 = points[i];
+        const D2D1_POINT_2F& p2 = points[i + 1];
+        const D2D1_POINT_2F& p3 = (i + 2 < points.size()) ? points[i + 2] : points[i + 1];
+
+        const D2D1_BEZIER_SEGMENT bezier{
+            D2D1::Point2F(
+                p1.x + (p2.x - p0.x) / 6.0f,
+                p1.y + (p2.y - p0.y) / 6.0f),
+            D2D1::Point2F(
+                p2.x - (p3.x - p1.x) / 6.0f,
+                p2.y - (p3.y - p1.y) / 6.0f),
+            p2
+        };
+        sink->AddBezier(bezier);
+    }
+}
+
+void SpawnTextSnowChunk(OverlayWindowData* data, size_t layer, int releaseColumn, int weight, bool releaseLeft)
+{
+    if (!data || layer >= data->snowTextLayerTop.size() || weight <= 0)
+    {
+        return;
+    }
+
+    const auto& layerTop = data->snowTextLayerTop[layer];
+    const auto& layerBottom = data->snowTextLayerBottom[layer];
+    if (releaseColumn < 0 || releaseColumn >= static_cast<int>(layerTop.size()))
+    {
+        return;
+    }
+    if (layerTop[static_cast<size_t>(releaseColumn)] < 0 || layerBottom[static_cast<size_t>(releaseColumn)] < 0)
+    {
+        return;
+    }
+
+    OverlayWindowData::Snowflake flake{};
+    flake.profile = BuildSnowChunkProfile(weight);
+    flake.lobes = BuildSnowChunkLobes(data, weight);
+    int totalWeight = 0;
+    for (int value : flake.profile)
+    {
+        totalWeight += value;
+    }
+    const float columnCenterX = static_cast<float>(releaseColumn * data->snowColumnWidth + (data->snowColumnWidth / 2));
+    const float sideBias = releaseLeft ? -3.2f : 3.2f;
+    flake.x = columnCenterX + sideBias;
+    flake.y = static_cast<float>(layerTop[static_cast<size_t>(releaseColumn)] - std::max(2, totalWeight / 2));
+    flake.speed = kSnowPhysics.chunkInitialSpeed + static_cast<float>(totalWeight) * kSnowPhysics.chunkSpeedFactor;
+    flake.accelerationY = kSnowPhysics.chunkGravity;
+    flake.drift = (releaseLeft ? -kSnowPhysics.chunkDriftBase : kSnowPhysics.chunkDriftBase) +
+        (NextSnowRandom(data) - 0.5f) * kSnowPhysics.chunkDriftJitter;
+    flake.radius = std::clamp(4 + totalWeight / 2, 6, 14);
+    flake.weight = totalWeight;
+    flake.alpha = 0.98f;
+    flake.rotation = (NextSnowRandom(data) - 0.5f) * 0.18f;
+    flake.angularVelocity = (releaseLeft ? -1.0f : 1.0f) * (0.10f + NextSnowRandom(data) * 0.18f);
+    flake.ignoreTextSurface = true;
+    flake.textIgnoreFrames = 0;
+    flake.textIgnoreUntilY = static_cast<float>(layerBottom[static_cast<size_t>(releaseColumn)] + 3);
+    flake.state = OverlayWindowData::SnowflakeState::Sliding;
+    flake.source = OverlayWindowData::SnowflakeSource::TextSlide;
+    data->snowflakes.push_back(flake);
+}
+
+void ReleaseTextSnowAvalanches(OverlayWindowData* data)
+{
+    if (!data || data->snowTextLayerDepth.empty())
+    {
+        return;
+    }
+
+    for (size_t layer = 0; layer < data->snowTextLayerDepth.size(); ++layer)
+    {
+        auto& layerTop = data->snowTextLayerTop[layer];
+        auto& layerBottom = data->snowTextLayerBottom[layer];
+        auto& layerDepth = data->snowTextLayerDepth[layer];
+        auto& layerCooldown = data->snowTextLayerReleaseCooldown[layer];
+        auto& layerInstability = data->snowTextLayerInstability[layer];
+        auto& layerLooseness = data->snowTextLayerLooseness[layer];
+        auto& layerFracture = data->snowTextLayerFracture[layer];
+
+        for (size_t start = 0; start < layerDepth.size();)
+        {
+            if (layerTop[start] < 0)
+            {
+                ++start;
+                continue;
+            }
+
+            size_t end = start;
+            while (end + 1 < layerTop.size() && layerTop[end + 1] >= 0)
+            {
+                ++end;
+            }
+
+            int depthSum = 0;
+            int maxDepthInRun = 0;
+            for (size_t column = start; column <= end; ++column)
+            {
+                depthSum += layerDepth[column];
+                maxDepthInRun = std::max(maxDepthInRun, layerDepth[column]);
+            }
+
+            const int runLength = static_cast<int>(end - start + 1);
+            const int averageDepth = (runLength > 0) ? (depthSum / runLength) : 0;
+            const int edgeSpan = std::min(4, runLength);
+            const auto computeEdgeMass = [&](bool left) -> int
+            {
+                int edgeMass = 0;
+                int thickColumns = 0;
+                for (int i = 0; i < edgeSpan; ++i)
+                {
+                    const size_t index = left ? (start + i) : (end - i);
+                    if (layerCooldown[index] > 0)
+                    {
+                        continue;
+                    }
+                    if (layerDepth[index] >= kSnowPhysics.chunkReleaseMinDepth)
+                    {
+                        ++thickColumns;
+                    }
+                    edgeMass += std::max(0, layerDepth[index] - std::max(2, averageDepth));
+                }
+                return (thickColumns >= kSnowPhysics.chunkReleaseMinColumns) ? edgeMass : 0;
+            };
+
+            const int leftEdgeMass = computeEdgeMass(true);
+            const int rightEdgeMass = computeEdgeMass(false);
+            const int releaseTrigger = kSnowPhysics.chunkReleaseTrigger;
+            float runInstability = 0.0f;
+            for (size_t column = start; column <= end; ++column)
+            {
+                runInstability = std::max(runInstability, layerInstability[column]);
+            }
+
+            if (maxDepthInRun < kSnowPhysics.chunkReleaseMinDepth)
+            {
+                start = end + 1;
+                continue;
+            }
+
+            const bool releaseLeft = leftEdgeMass >= rightEdgeMass;
+            const size_t edgeColumn = releaseLeft ? start : end;
+            if (layerBottom[edgeColumn] >= 0)
+            {
+                const int dominantEdgeMass = std::max(leftEdgeMass, rightEdgeMass);
+                const float instabilityScore =
+                    static_cast<float>(std::max(0, dominantEdgeMass - releaseTrigger)) * 0.55f +
+                    static_cast<float>(std::max(0, maxDepthInRun - kSnowPhysics.chunkReleaseMinDepth)) * 0.45f +
+                    runInstability +
+                    (NextSnowRandom(data) - 0.5f) * kSnowPhysics.chunkReleaseRandomness;
+                const float requiredInstability =
+                    4.2f + NextSnowRandom(data) * 3.2f + static_cast<float>(std::max(0, releaseTrigger - dominantEdgeMass)) * 0.18f;
+                if (dominantEdgeMass < releaseTrigger || instabilityScore < requiredInstability)
+                {
+                    const int affectLeft = releaseLeft ? static_cast<int>(start) : std::max(static_cast<int>(start), static_cast<int>(end) - edgeSpan + 1);
+                    const int affectRight = releaseLeft ? std::min(static_cast<int>(end), static_cast<int>(start) + edgeSpan - 1) : static_cast<int>(end);
+                    for (int column = affectLeft; column <= affectRight; ++column)
+                    {
+                        layerLooseness[static_cast<size_t>(column)] +=
+                            std::max(0.0f, instabilityScore) * 0.03f * kSnowPhysics.textLoosenessGrow;
+                        if (layerLooseness[static_cast<size_t>(column)] > kSnowPhysics.textLoosenessThreshold * 0.5f)
+                        {
+                            layerFracture[static_cast<size_t>(column)] +=
+                                std::max(0.0f, instabilityScore - 1.0f) * 0.018f * kSnowPhysics.textFractureGrow;
+                        }
+                    }
+                    start = end + 1;
+                    continue;
+                }
+
+                const int affectLeft = releaseLeft ? static_cast<int>(start) : std::max(static_cast<int>(start), static_cast<int>(end) - edgeSpan + 1);
+                const int affectRight = releaseLeft ? std::min(static_cast<int>(end), static_cast<int>(start) + edgeSpan - 1) : static_cast<int>(end);
+                float loosenessPeak = 0.0f;
+                float fracturePeak = 0.0f;
+                for (int column = affectLeft; column <= affectRight; ++column)
+                {
+                    layerLooseness[static_cast<size_t>(column)] += instabilityScore * 0.05f * kSnowPhysics.textLoosenessGrow;
+                    layerFracture[static_cast<size_t>(column)] += instabilityScore * 0.03f * kSnowPhysics.textFractureGrow;
+                    loosenessPeak = std::max(loosenessPeak, layerLooseness[static_cast<size_t>(column)]);
+                    fracturePeak = std::max(fracturePeak, layerFracture[static_cast<size_t>(column)]);
+                }
+                if (loosenessPeak < kSnowPhysics.textLoosenessThreshold ||
+                    fracturePeak < kSnowPhysics.textFractureThreshold)
+                {
+                    start = end + 1;
+                    continue;
+                }
+
+                const int releaseBudget = std::min(
+                    dominantEdgeMass + std::max(0, static_cast<int>(instabilityScore * 0.6f)),
+                    kSnowPhysics.chunkReleaseMax + 4);
+                const int desiredChunkWeight = std::clamp(
+                    releaseBudget / 2,
+                    kSnowPhysics.chunkMinWeight,
+                    kSnowPhysics.chunkMaxWeight);
+                int extractedWeight = 0;
+                for (size_t column = start; column <= end && extractedWeight < desiredChunkWeight; ++column)
+                {
+                    const size_t sourceColumn = releaseLeft ? (end - (column - start)) : column;
+                    const int keepDepth = std::max(4, averageDepth);
+                    while (extractedWeight < desiredChunkWeight && layerDepth[sourceColumn] > keepDepth)
+                    {
+                        --layerDepth[sourceColumn];
+                        ++extractedWeight;
+                    }
+                }
+
+                if (extractedWeight >= kSnowPhysics.chunkMinWeight)
+                {
+                    SpawnTextSnowChunk(data, layer, static_cast<int>(edgeColumn), extractedWeight, releaseLeft);
+                    const int cooldownLeft = std::max(static_cast<int>(start), static_cast<int>(edgeColumn) - edgeSpan - 1);
+                    const int cooldownRight = std::min(static_cast<int>(end), static_cast<int>(edgeColumn) + edgeSpan + 1);
+                    for (int cooldownColumn = cooldownLeft; cooldownColumn <= cooldownRight; ++cooldownColumn)
+                    {
+                        layerCooldown[static_cast<size_t>(cooldownColumn)] =
+                            std::max(
+                                layerCooldown[static_cast<size_t>(cooldownColumn)],
+                                kSnowPhysics.chunkCooldownFrames +
+                                static_cast<int>(NextSnowRandom(data) * static_cast<float>(kSnowPhysics.chunkCooldownJitter)));
+                        layerInstability[static_cast<size_t>(cooldownColumn)] *= 0.35f;
+                        layerLooseness[static_cast<size_t>(cooldownColumn)] *= 0.25f;
+                        layerFracture[static_cast<size_t>(cooldownColumn)] *= 0.18f;
+                    }
+                }
+                else
+                {
+                    for (size_t column = start; column <= end && extractedWeight > 0; ++column)
+                    {
+                        const size_t restoreColumn = releaseLeft ? column : (end - (column - start));
+                        ++layerDepth[restoreColumn];
+                        --extractedWeight;
+                    }
+                }
+            }
+
+            start = end + 1;
+        }
+    }
+}
+
+void EnableSnowEffectForOverlay(HWND overlay)
+{
+    auto* data = reinterpret_cast<OverlayWindowData*>(GetWindowLongPtrW(overlay, GWLP_USERDATA));
+    if (!data)
+    {
+        return;
+    }
+
+    RECT rect{};
+    GetClientRect(overlay, &rect);
+    data->snowEnabled = true;
+    data->rainEnabled = false;
+    data->snowSeed = static_cast<uint32_t>(GetTickCount()) ^ static_cast<uint32_t>(reinterpret_cast<uintptr_t>(overlay));
+    data->lastSnowUpdateTick = GetTickCount64();
+    data->snowSpawnAccumulator = 0.0;
+    const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+    const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+    data->snowTextSurfaceReady = false;
+    data->snowSurfaceWidth = width;
+    data->snowSurfaceHeight = height;
+    const int columnCount = std::max(1, (width + data->snowColumnWidth - 1) / data->snowColumnWidth);
+    data->snowBottomDepth.assign(static_cast<size_t>(columnCount), 0);
+    data->snowTextDepth.assign(static_cast<size_t>(columnCount), 0);
+    data->snowTextTop.assign(static_cast<size_t>(columnCount), -1);
+    data->snowTextBottom.assign(static_cast<size_t>(columnCount), -1);
+    data->snowTextCapacity.assign(static_cast<size_t>(columnCount), 0);
+    data->snowTextSegment.assign(static_cast<size_t>(columnCount), -1);
+    data->snowTextAvalancheCooldown.assign(static_cast<size_t>(columnCount), 0);
+    data->snowTextLayerDepth.clear();
+    data->snowTextLayerTop.clear();
+    data->snowTextLayerBottom.clear();
+    data->snowTextLayerCapacity.clear();
+    data->snowTextLayerReleaseCooldown.clear();
+    data->snowTextLayerInstability.clear();
+    data->snowTextLayerLooseness.clear();
+    data->snowTextLayerFracture.clear();
+    data->snowflakes.clear();
+    data->rainBottomDepth.clear();
+    data->rainTextLayerDepth.clear();
+    data->rainTextLayerFlowCooldown.clear();
+    data->rainDrops.clear();
+}
+
+void EnableSnowEffectForCurrentOverlays()
+{
+    for (HWND overlay : g_app.overlays)
+    {
+        EnableSnowEffectForOverlay(overlay);
+    }
+}
+
+void EnableRainEffectForOverlay(HWND overlay)
+{
+    auto* data = reinterpret_cast<OverlayWindowData*>(GetWindowLongPtrW(overlay, GWLP_USERDATA));
+    if (!data)
+    {
+        return;
+    }
+
+    RECT rect{};
+    GetClientRect(overlay, &rect);
+    data->rainEnabled = true;
+    data->snowEnabled = false;
+    data->snowSeed = static_cast<uint32_t>(GetTickCount()) ^ static_cast<uint32_t>(reinterpret_cast<uintptr_t>(overlay)) ^ 0x51A7D321u;
+    data->lastSnowUpdateTick = GetTickCount64();
+    data->snowSpawnAccumulator = 0.0;
+    const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+    const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+    data->snowTextSurfaceReady = false;
+    data->snowSurfaceWidth = width;
+    data->snowSurfaceHeight = height;
+    const int columnCount = std::max(1, (width + data->snowColumnWidth - 1) / data->snowColumnWidth);
+    data->rainBottomDepth.assign(static_cast<size_t>(columnCount), 0);
+    data->rainTextLayerDepth.clear();
+    data->rainTextLayerFlowCooldown.clear();
+    data->rainDrops.clear();
+    data->snowflakes.clear();
+}
+
+void EnableRainEffectForCurrentOverlays()
+{
+    for (HWND overlay : g_app.overlays)
+    {
+        EnableRainEffectForOverlay(overlay);
+    }
+}
+
+void UpdateSnowForOverlay(HWND overlay)
+{
+    auto* data = reinterpret_cast<OverlayWindowData*>(GetWindowLongPtrW(overlay, GWLP_USERDATA));
+    if (!data || !data->snowEnabled)
+    {
+        return;
+    }
+
+    RECT rect{};
+    GetClientRect(overlay, &rect);
+    const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+    const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+    const int columnCount = std::max(1, (width + data->snowColumnWidth - 1) / data->snowColumnWidth);
+    const ULONGLONG nowTick = GetTickCount64();
+    double deltaSeconds = 1.0 / 60.0;
+    if (data->lastSnowUpdateTick != 0 && nowTick > data->lastSnowUpdateTick)
+    {
+        deltaSeconds = static_cast<double>(nowTick - data->lastSnowUpdateTick) / 1000.0;
+    }
+    data->lastSnowUpdateTick = nowTick;
+    deltaSeconds = std::clamp(deltaSeconds, 1.0 / 240.0, 0.05);
+
+    if (static_cast<int>(data->snowBottomDepth.size()) != columnCount)
+    {
+        data->snowBottomDepth.assign(static_cast<size_t>(columnCount), 0);
+        data->snowTextDepth.assign(static_cast<size_t>(columnCount), 0);
+        data->snowTextTop.assign(static_cast<size_t>(columnCount), -1);
+        data->snowTextBottom.assign(static_cast<size_t>(columnCount), -1);
+        data->snowTextCapacity.assign(static_cast<size_t>(columnCount), 0);
+        data->snowTextSegment.assign(static_cast<size_t>(columnCount), -1);
+        data->snowTextAvalancheCooldown.assign(static_cast<size_t>(columnCount), 0);
+        data->snowTextLayerDepth.clear();
+        data->snowTextLayerTop.clear();
+        data->snowTextLayerBottom.clear();
+        data->snowTextLayerCapacity.clear();
+        data->snowTextLayerReleaseCooldown.clear();
+        data->snowTextLayerInstability.clear();
+        data->snowTextLayerLooseness.clear();
+        data->snowTextLayerFracture.clear();
+        data->snowflakes.clear();
+        data->snowSpawnAccumulator = 0.0;
+        data->snowTextSurfaceReady = false;
+        data->snowSurfaceWidth = width;
+        data->snowSurfaceHeight = height;
+    }
+
+    bool screenFilled = true;
+    for (int column = 0; column < columnCount; ++column)
+    {
+        const int bottomDepth = (column < static_cast<int>(data->snowBottomDepth.size()))
+            ? data->snowBottomDepth[static_cast<size_t>(column)]
+            : 0;
+        int textDepth = 0;
+        for (size_t layer = 0; layer < data->snowTextLayerDepth.size(); ++layer)
+        {
+            if (column < static_cast<int>(data->snowTextLayerDepth[layer].size()))
+            {
+                textDepth += data->snowTextLayerDepth[layer][static_cast<size_t>(column)];
+            }
+        }
+        if (bottomDepth + textDepth < height)
+        {
+            screenFilled = false;
+            break;
+        }
+    }
+
+    const double spawnRatePerSecond = std::clamp(
+        static_cast<double>(width) * kSnowPhysics.spawnRatePerPixel,
+        kSnowPhysics.spawnRateMin,
+        kSnowPhysics.spawnRateMax);
+    if (screenFilled)
+    {
+        data->snowSpawnAccumulator = 0.0;
+    }
+    else
+    {
+        data->snowSpawnAccumulator += spawnRatePerSecond * deltaSeconds;
+    }
+    const double maxPendingSpawns = 4096.0;
+    data->snowSpawnAccumulator = std::min(data->snowSpawnAccumulator, maxPendingSpawns);
+    int spawnCount = static_cast<int>(data->snowSpawnAccumulator);
+    data->snowSpawnAccumulator -= spawnCount;
+    for (auto& layerCooldown : data->snowTextLayerReleaseCooldown)
+    {
+        for (auto& cooldown : layerCooldown)
+        {
+            if (cooldown > 0)
+            {
+                --cooldown;
+            }
+        }
+    }
+    for (auto& layerInstability : data->snowTextLayerInstability)
+    {
+        for (auto& instability : layerInstability)
+        {
+            instability = std::max(0.0f, instability - static_cast<float>(kSnowPhysics.textInstabilityDecay * deltaSeconds));
+        }
+    }
+    for (auto& loosenessLayer : data->snowTextLayerLooseness)
+    {
+        for (auto& looseness : loosenessLayer)
+        {
+            looseness = std::max(0.0f, looseness - static_cast<float>(kSnowPhysics.textLoosenessDecay * deltaSeconds));
+        }
+    }
+    for (auto& fractureLayer : data->snowTextLayerFracture)
+    {
+        for (auto& fracture : fractureLayer)
+        {
+            fracture = std::max(0.0f, fracture - static_cast<float>(kSnowPhysics.textFractureDecay * deltaSeconds));
+        }
+    }
+    const size_t maxActiveSnowflakes = kSnowPhysics.maxActiveSnowflakes;
+    while (!screenFilled && spawnCount > 0 && data->snowflakes.size() < maxActiveSnowflakes)
+    {
+        OverlayWindowData::Snowflake flake{};
+        const float spawnMargin = std::min(14.0f, std::max(4.0f, static_cast<float>(width) * 0.015f));
+        const float usableWidth = std::max(1.0f, static_cast<float>(width - 1) - spawnMargin * 2.0f);
+        flake.x = spawnMargin + NextSnowRandom(data) * usableWidth;
+        flake.y = -20.0f - NextSnowRandom(data) * 80.0f;
+        flake.speed = kSnowPhysics.snowflakeMinSpeed + NextSnowRandom(data) * kSnowPhysics.snowflakeSpeedRange;
+        flake.accelerationY = 0.0f;
+        flake.drift = kSnowPhysics.snowflakeDriftMin +
+            NextSnowRandom(data) * (kSnowPhysics.snowflakeDriftMax - kSnowPhysics.snowflakeDriftMin);
+        flake.radius = kSnowPhysics.snowflakeMinRadius +
+            static_cast<int>(NextSnowRandom(data) * static_cast<float>(kSnowPhysics.snowflakeRadiusRange));
+        flake.weight = std::max(1, flake.radius - 1);
+        flake.alpha = 0.70f + NextSnowRandom(data) * 0.25f;
+        flake.state = OverlayWindowData::SnowflakeState::Falling;
+        flake.source = OverlayWindowData::SnowflakeSource::Sky;
+        data->snowflakes.push_back(flake);
+        --spawnCount;
+    }
+
+    for (auto it = data->snowflakes.begin(); it != data->snowflakes.end();)
+    {
+        auto& flake = *it;
+        if (flake.textIgnoreFrames > 0)
+        {
+            --flake.textIgnoreFrames;
+            if (flake.textIgnoreFrames == 0)
+            {
+                flake.ignoreTextSurface = false;
+            }
+        }
+        if (flake.ignoreTextSurface && flake.textIgnoreUntilY >= 0.0f && flake.y >= flake.textIgnoreUntilY)
+        {
+            flake.ignoreTextSurface = false;
+            flake.textIgnoreUntilY = -1.0f;
+        }
+
+        if (flake.source == OverlayWindowData::SnowflakeSource::TextSlide)
+        {
+            flake.speed += flake.accelerationY * static_cast<float>(deltaSeconds);
+            flake.speed = std::min(flake.speed, kSnowPhysics.chunkMaxSpeed);
+            flake.drift *= kSnowPhysics.chunkDriftDamping;
+            flake.rotation += flake.angularVelocity * static_cast<float>(deltaSeconds);
+        }
+
+        const float sideMargin = std::min(14.0f, std::max(4.0f, static_cast<float>(width) * 0.015f));
+        const float targetX = std::clamp(
+            flake.x + static_cast<float>(flake.drift * deltaSeconds),
+            sideMargin,
+            static_cast<float>(width - 1) - sideMargin);
+        const float targetY = flake.y + static_cast<float>(flake.speed * deltaSeconds);
+        const float moveDx = targetX - flake.x;
+        const float moveDy = targetY - flake.y;
+        const int subSteps = std::max(1, static_cast<int>(std::ceil(std::max(std::fabs(moveDx), std::fabs(moveDy)) / std::max(1.0f, static_cast<float>(flake.radius)))));
+        bool settledThisFrame = false;
+
+        for (int step = 0; step < subSteps; ++step)
+        {
+            flake.x += moveDx / static_cast<float>(subSteps);
+            flake.y += moveDy / static_cast<float>(subSteps);
+
+            const int column = std::clamp(static_cast<int>(flake.x) / data->snowColumnWidth, 0, columnCount - 1);
+            const int bottomSurfaceY = height - data->snowBottomDepth[static_cast<size_t>(column)] - flake.radius;
+            int targetLayer = -1;
+            int textSurfaceY = bottomSurfaceY;
+            if (!flake.ignoreTextSurface)
+            {
+                for (size_t layer = 0; layer < data->snowTextLayerTop.size(); ++layer)
+                {
+                    if (column >= static_cast<int>(data->snowTextLayerTop[layer].size()))
+                    {
+                        continue;
+                    }
+                    const int textTop = data->snowTextLayerTop[layer][static_cast<size_t>(column)];
+                    const int textBottom = data->snowTextLayerBottom[layer][static_cast<size_t>(column)];
+                    const int textCapacity = data->snowTextLayerCapacity[layer][static_cast<size_t>(column)];
+                    const int textDepth = data->snowTextLayerDepth[layer][static_cast<size_t>(column)];
+                    if (textTop < 0 || textBottom < 0 || textCapacity <= 0)
+                    {
+                        continue;
+                    }
+                    if (flake.y > static_cast<float>(textBottom + flake.radius))
+                    {
+                        continue;
+                    }
+                    const int candidateSurfaceY = textTop - textDepth - flake.radius;
+                    if (candidateSurfaceY <= bottomSurfaceY)
+                    {
+                        textSurfaceY = candidateSurfaceY;
+                        targetLayer = static_cast<int>(layer);
+                        break;
+                    }
+                }
+            }
+
+            const int landingY = (targetLayer >= 0) ? std::min(bottomSurfaceY, textSurfaceY) : bottomSurfaceY;
+            if (flake.y >= static_cast<float>(landingY))
+            {
+                const bool settledOnText = targetLayer >= 0 && (textSurfaceY <= bottomSurfaceY);
+                if (settledOnText)
+                {
+                    if (flake.source == OverlayWindowData::SnowflakeSource::TextSlide && !flake.profile.empty())
+                    {
+                        auto& targetDepth = data->snowTextLayerDepth[static_cast<size_t>(targetLayer)];
+                        auto& targetTop = data->snowTextLayerTop[static_cast<size_t>(targetLayer)];
+                        auto& targetInstability = data->snowTextLayerInstability[static_cast<size_t>(targetLayer)];
+                        const int center = static_cast<int>(flake.profile.size() / 2);
+                        for (size_t profileIndex = 0; profileIndex < flake.profile.size(); ++profileIndex)
+                        {
+                            const int targetColumnIndex = column + static_cast<int>(profileIndex) - center;
+                            if (targetColumnIndex < 0 || targetColumnIndex >= columnCount)
+                            {
+                                continue;
+                            }
+                            if (targetColumnIndex >= static_cast<int>(targetTop.size()) ||
+                                targetTop[static_cast<size_t>(targetColumnIndex)] < 0)
+                            {
+                                continue;
+                            }
+                            targetDepth[static_cast<size_t>(targetColumnIndex)] += flake.profile[profileIndex];
+                            targetInstability[static_cast<size_t>(targetColumnIndex)] +=
+                                static_cast<float>(flake.profile[profileIndex]) * kSnowPhysics.textInstabilityChunkGain;
+                        }
+
+                        if (targetLayer < static_cast<int>(data->snowTextLayerReleaseCooldown.size()))
+                        {
+                            auto& layerCooldown = data->snowTextLayerReleaseCooldown[static_cast<size_t>(targetLayer)];
+                            const int leftColumn = std::max(0, column - center - 1);
+                            const int rightColumn = std::min(columnCount - 1, column + center + 1);
+                            for (int cooldownColumn = leftColumn; cooldownColumn <= rightColumn; ++cooldownColumn)
+                            {
+                                if (cooldownColumn < static_cast<int>(layerCooldown.size()))
+                                {
+                                    layerCooldown[static_cast<size_t>(cooldownColumn)] =
+                                        std::max(layerCooldown[static_cast<size_t>(cooldownColumn)], 24);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const int snowStep = std::max(1, flake.weight);
+                        auto& targetDepth = data->snowTextLayerDepth[static_cast<size_t>(targetLayer)];
+                        auto& targetTop = data->snowTextLayerTop[static_cast<size_t>(targetLayer)];
+                        auto& targetInstability = data->snowTextLayerInstability[static_cast<size_t>(targetLayer)];
+                        AddSoftSnowToTextLayer(targetDepth, targetTop, column, snowStep);
+                        const int left = std::max(0, column - 2);
+                        const int right = std::min(columnCount - 1, column + 2);
+                        for (int affected = left; affected <= right; ++affected)
+                        {
+                            if (targetTop[static_cast<size_t>(affected)] >= 0)
+                            {
+                                targetInstability[static_cast<size_t>(affected)] +=
+                                    (affected == column) ? kSnowPhysics.textInstabilityCenterGain : kSnowPhysics.textInstabilitySideGain;
+                            }
+                        }
+                    }
+                    if (flake.source == OverlayWindowData::SnowflakeSource::TextSlide &&
+                        targetLayer < static_cast<int>(data->snowTextLayerReleaseCooldown.size()))
+                    {
+                        auto& layerCooldown = data->snowTextLayerReleaseCooldown[static_cast<size_t>(targetLayer)];
+                        const int leftColumn = std::max(0, column - 2);
+                        const int rightColumn = std::min(columnCount - 1, column + 2);
+                        for (int cooldownColumn = leftColumn; cooldownColumn <= rightColumn; ++cooldownColumn)
+                        {
+                            if (cooldownColumn < static_cast<int>(layerCooldown.size()))
+                            {
+                                layerCooldown[static_cast<size_t>(cooldownColumn)] =
+                                    std::max(layerCooldown[static_cast<size_t>(cooldownColumn)], 18);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    const int snowStep = std::max(1, flake.weight);
+                    AddSnowDepthSpread(data->snowBottomDepth, nullptr, column, snowStep, true);
+                }
+                settledThisFrame = true;
+                break;
+            }
+        }
+
+        if (settledThisFrame)
+        {
+            it = data->snowflakes.erase(it);
+            continue;
+        }
+
+        ++it;
+    }
+
+    RelaxSnowDepths(data->snowBottomDepth, kSnowPhysics.bottomRelaxSlope, true);
+    for (size_t layer = 0; layer < data->snowTextLayerDepth.size(); ++layer)
+    {
+        RelaxTextSnowDepths(
+            data->snowTextLayerDepth[layer],
+            data->snowTextLayerTop[layer],
+            (layer < data->snowTextLayerInstability.size()) ? &data->snowTextLayerInstability[layer] : nullptr);
+    }
+    ReleaseTextSnowAvalanches(data);
+    for (size_t layer = 0; layer < data->snowTextLayerDepth.size(); ++layer)
+    {
+        RelaxTextSnowDepths(
+            data->snowTextLayerDepth[layer],
+            data->snowTextLayerTop[layer],
+            (layer < data->snowTextLayerInstability.size()) ? &data->snowTextLayerInstability[layer] : nullptr);
+    }
+    RelaxSnowDepths(data->snowBottomDepth, kSnowPhysics.bottomRelaxSlope, true);
+
+    InvalidateRect(overlay, nullptr, FALSE);
+}
+
+void UpdateSnowForCurrentOverlays()
+{
+    for (HWND overlay : g_app.overlays)
+    {
+        UpdateSnowForOverlay(overlay);
+    }
+}
+
+void AddRainDepthSpread(std::vector<int>& depths, const std::vector<int>* mask, int centerColumn, int amount)
+{
+    if (depths.empty() || amount <= 0)
+    {
+        return;
+    }
+
+    for (int remaining = amount; remaining > 0; --remaining)
+    {
+        for (int offset : { 0, -1, 1, -2, 2 })
+        {
+            const int column = centerColumn + offset;
+            if (column < 0 || column >= static_cast<int>(depths.size()))
+            {
+                continue;
+            }
+            if (mask && (*mask)[static_cast<size_t>(column)] < 0)
+            {
+                continue;
+            }
+            ++depths[static_cast<size_t>(column)];
+            break;
+        }
+    }
+}
+
+void SpawnRainFlowDrop(OverlayWindowData* data, size_t layer, int releaseColumn, int weight, bool fromLeft)
+{
+    if (!data || layer >= data->snowTextLayerBottom.size() || releaseColumn < 0 ||
+        releaseColumn >= static_cast<int>(data->snowTextLayerBottom[layer].size()) || weight <= 0)
+    {
+        return;
+    }
+
+    const auto& layerBottom = data->snowTextLayerBottom[layer];
+    const auto& layerTop = data->snowTextLayerTop[layer];
+    if (layerBottom[static_cast<size_t>(releaseColumn)] < 0 || layerTop[static_cast<size_t>(releaseColumn)] < 0)
+    {
+        return;
+    }
+
+    OverlayWindowData::RainDrop drop{};
+    drop.x = static_cast<float>(releaseColumn * data->snowColumnWidth + (data->snowColumnWidth / 2));
+    drop.y = static_cast<float>(layerBottom[static_cast<size_t>(releaseColumn)] - 1);
+    drop.vx = fromLeft ? -10.0f : 10.0f;
+    drop.vy = 180.0f + static_cast<float>(weight) * 12.0f;
+    drop.length = 10.0f + static_cast<float>(weight) * 1.5f;
+    drop.weight = weight;
+    drop.alpha = 0.82f;
+    drop.ignoreTextSurface = true;
+    drop.textIgnoreUntilY = static_cast<float>(layerBottom[static_cast<size_t>(releaseColumn)] + 2);
+    drop.fromFlow = true;
+    drop.profile.assign(3, std::max(1, weight / 3));
+    data->rainDrops.push_back(std::move(drop));
+}
+
+void FlowRainDepths(std::vector<int>& depths, const std::vector<int>* mask, bool flatten)
+{
+    if (depths.size() < 2)
+    {
+        return;
+    }
+
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (size_t i = 1; i < depths.size(); ++i)
+        {
+            const bool validLeft = !mask || (*mask)[i - 1] >= 0;
+            const bool validRight = !mask || (*mask)[i] >= 0;
+            if (!validLeft || !validRight)
+            {
+                continue;
+            }
+            while (depths[i] > depths[i - 1] + 1)
+            {
+                --depths[i];
+                ++depths[i - 1];
+            }
+            while (depths[i - 1] > depths[i] + 1)
+            {
+                --depths[i - 1];
+                ++depths[i];
+            }
+        }
+    }
+
+    if (flatten && depths.size() >= 3)
+    {
+        for (size_t i = 1; i + 1 < depths.size(); ++i)
+        {
+            const int average = (depths[i - 1] + depths[i] * 2 + depths[i + 1]) / 4;
+            depths[i] = average;
+        }
+    }
+}
+
+void ReleaseRainFromTextLayers(OverlayWindowData* data)
+{
+    if (!data)
+    {
+        return;
+    }
+
+    for (size_t layer = 0; layer < data->rainTextLayerDepth.size(); ++layer)
+    {
+        auto& layerDepth = data->rainTextLayerDepth[layer];
+        auto& layerTop = data->snowTextLayerTop[layer];
+        auto& layerBottom = data->snowTextLayerBottom[layer];
+        auto& cooldown = data->rainTextLayerFlowCooldown[layer];
+
+        for (size_t start = 0; start < layerDepth.size();)
+        {
+            if (layerTop[start] < 0)
+            {
+                ++start;
+                continue;
+            }
+
+            size_t end = start;
+            while (end + 1 < layerDepth.size() && layerTop[end + 1] >= 0)
+            {
+                ++end;
+            }
+
+            const int edgeSpan = std::min(3, static_cast<int>(end - start + 1));
+            auto releaseEdge = [&](bool left)
+            {
+                int edgeWater = 0;
+                for (int i = 0; i < edgeSpan; ++i)
+                {
+                    const size_t index = left ? (start + i) : (end - i);
+                    if (cooldown[index] > 0)
+                    {
+                        continue;
+                    }
+                    edgeWater += layerDepth[index];
+                }
+                if (edgeWater < 7)
+                {
+                    return;
+                }
+
+                int weight = std::min(3, edgeWater / 4);
+                int removed = 0;
+                for (int i = 0; i < edgeSpan && removed < weight; ++i)
+                {
+                    const size_t index = left ? (start + i) : (end - i);
+                    while (layerDepth[index] > 0 && removed < weight)
+                    {
+                        --layerDepth[index];
+                        ++removed;
+                    }
+                    cooldown[index] = std::max(cooldown[index], 8);
+                }
+                if (removed > 0)
+                {
+                    SpawnRainFlowDrop(data, layer, static_cast<int>(left ? start : end), removed, left);
+                }
+            };
+
+            releaseEdge(true);
+            releaseEdge(false);
+            start = end + 1;
+        }
+    }
+}
+
+void UpdateRainForOverlay(HWND overlay)
+{
+    auto* data = reinterpret_cast<OverlayWindowData*>(GetWindowLongPtrW(overlay, GWLP_USERDATA));
+    if (!data || !data->rainEnabled)
+    {
+        return;
+    }
+
+    RECT rect{};
+    GetClientRect(overlay, &rect);
+    const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+    const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+    const int columnCount = std::max(1, (width + data->snowColumnWidth - 1) / data->snowColumnWidth);
+    const ULONGLONG nowTick = GetTickCount64();
+    double deltaSeconds = 1.0 / 60.0;
+    if (data->lastSnowUpdateTick != 0 && nowTick > data->lastSnowUpdateTick)
+    {
+        deltaSeconds = static_cast<double>(nowTick - data->lastSnowUpdateTick) / 1000.0;
+    }
+    data->lastSnowUpdateTick = nowTick;
+    deltaSeconds = std::clamp(deltaSeconds, 1.0 / 240.0, 0.05);
+
+    if (static_cast<int>(data->rainBottomDepth.size()) != columnCount)
+    {
+        data->rainBottomDepth.assign(static_cast<size_t>(columnCount), 0);
+        data->rainTextLayerDepth.clear();
+        data->rainTextLayerFlowCooldown.clear();
+        data->rainDrops.clear();
+        data->snowTextSurfaceReady = false;
+        data->snowSurfaceWidth = width;
+        data->snowSurfaceHeight = height;
+    }
+
+    while (data->rainTextLayerDepth.size() < data->snowTextLayerTop.size())
+    {
+        data->rainTextLayerDepth.push_back(std::vector<int>(static_cast<size_t>(columnCount), 0));
+        data->rainTextLayerFlowCooldown.push_back(std::vector<int>(static_cast<size_t>(columnCount), 0));
+    }
+
+    data->snowSpawnAccumulator += std::clamp(static_cast<double>(width) * 0.20, 36.0, 220.0) * deltaSeconds;
+    const size_t maxActiveDrops = 1200;
+    while (data->snowSpawnAccumulator >= 1.0 && data->rainDrops.size() < maxActiveDrops)
+    {
+        OverlayWindowData::RainDrop drop{};
+        drop.x = NextSnowRandom(data) * static_cast<float>(width - 1);
+        drop.y = -20.0f - NextSnowRandom(data) * 60.0f;
+        drop.vx = -12.0f + NextSnowRandom(data) * 8.0f;
+        drop.vy = 210.0f + NextSnowRandom(data) * 90.0f;
+        drop.length = 10.0f + NextSnowRandom(data) * 10.0f;
+        drop.weight = 1 + static_cast<int>(NextSnowRandom(data) * 2.0f);
+        drop.alpha = 0.55f + NextSnowRandom(data) * 0.25f;
+        data->rainDrops.push_back(std::move(drop));
+        data->snowSpawnAccumulator -= 1.0;
+    }
+
+    for (auto& layerCooldown : data->rainTextLayerFlowCooldown)
+    {
+        for (auto& cooldown : layerCooldown)
+        {
+            if (cooldown > 0)
+            {
+                --cooldown;
+            }
+        }
+    }
+
+    for (auto it = data->rainDrops.begin(); it != data->rainDrops.end();)
+    {
+        auto& drop = *it;
+        if (drop.ignoreTextSurface && drop.textIgnoreUntilY >= 0.0f && drop.y >= drop.textIgnoreUntilY)
+        {
+            drop.ignoreTextSurface = false;
+            drop.textIgnoreUntilY = -1.0f;
+        }
+
+        drop.vy += static_cast<float>(180.0 * deltaSeconds);
+        drop.x += drop.vx * static_cast<float>(deltaSeconds);
+        drop.y += drop.vy * static_cast<float>(deltaSeconds);
+
+        const int column = std::clamp(static_cast<int>(drop.x) / data->snowColumnWidth, 0, columnCount - 1);
+        const int bottomSurfaceY = height - data->rainBottomDepth[static_cast<size_t>(column)] - 1;
+        int targetLayer = -1;
+        int textSurfaceY = bottomSurfaceY;
+        if (!drop.ignoreTextSurface)
+        {
+            for (size_t layer = 0; layer < data->snowTextLayerTop.size(); ++layer)
+            {
+                if (column >= static_cast<int>(data->snowTextLayerTop[layer].size()) ||
+                    column >= static_cast<int>(data->rainTextLayerDepth[layer].size()))
+                {
+                    continue;
+                }
+                const int textTop = data->snowTextLayerTop[layer][static_cast<size_t>(column)];
+                const int textBottom = data->snowTextLayerBottom[layer][static_cast<size_t>(column)];
+                if (textTop < 0 || textBottom < 0)
+                {
+                    continue;
+                }
+                if (drop.y > static_cast<float>(textBottom + 2))
+                {
+                    continue;
+                }
+                const int candidateSurfaceY = textTop - data->rainTextLayerDepth[layer][static_cast<size_t>(column)] - 1;
+                if (candidateSurfaceY <= bottomSurfaceY)
+                {
+                    targetLayer = static_cast<int>(layer);
+                    textSurfaceY = candidateSurfaceY;
+                    break;
+                }
+            }
+        }
+
+        const int landingY = (targetLayer >= 0) ? std::min(bottomSurfaceY, textSurfaceY) : bottomSurfaceY;
+        if (drop.y >= static_cast<float>(landingY))
+        {
+            if (targetLayer >= 0 && textSurfaceY <= bottomSurfaceY)
+            {
+                if (drop.fromFlow && !drop.profile.empty())
+                {
+                    auto& targetDepth = data->rainTextLayerDepth[static_cast<size_t>(targetLayer)];
+                    const int center = static_cast<int>(drop.profile.size() / 2);
+                    for (size_t i = 0; i < drop.profile.size(); ++i)
+                    {
+                        const int targetColumnIndex = column + static_cast<int>(i) - center;
+                        if (targetColumnIndex < 0 || targetColumnIndex >= columnCount)
+                        {
+                            continue;
+                        }
+                        if (data->snowTextLayerTop[static_cast<size_t>(targetLayer)][static_cast<size_t>(targetColumnIndex)] < 0)
+                        {
+                            continue;
+                        }
+                        targetDepth[static_cast<size_t>(targetColumnIndex)] += drop.profile[i];
+                    }
+                    auto& cooldown = data->rainTextLayerFlowCooldown[static_cast<size_t>(targetLayer)];
+                    const int leftColumn = std::max(0, column - center - 1);
+                    const int rightColumn = std::min(columnCount - 1, column + center + 1);
+                    for (int i = leftColumn; i <= rightColumn; ++i)
+                    {
+                        cooldown[static_cast<size_t>(i)] = std::max(cooldown[static_cast<size_t>(i)], 18);
+                    }
+                }
+                else
+                {
+                    AddRainDepthSpread(
+                        data->rainTextLayerDepth[static_cast<size_t>(targetLayer)],
+                        &data->snowTextLayerTop[static_cast<size_t>(targetLayer)],
+                        column,
+                        drop.weight);
+                }
+            }
+            else
+            {
+                AddRainDepthSpread(data->rainBottomDepth, nullptr, column, drop.weight);
+            }
+            it = data->rainDrops.erase(it);
+            continue;
+        }
+
+        if (drop.y > static_cast<float>(height + 40))
+        {
+            AddRainDepthSpread(data->rainBottomDepth, nullptr, column, drop.weight);
+            it = data->rainDrops.erase(it);
+            continue;
+        }
+
+        ++it;
+    }
+
+    for (size_t layer = 0; layer < data->rainTextLayerDepth.size(); ++layer)
+    {
+        FlowRainDepths(data->rainTextLayerDepth[layer], &data->snowTextLayerTop[layer], false);
+    }
+    ReleaseRainFromTextLayers(data);
+    FlowRainDepths(data->rainBottomDepth, nullptr, true);
+    InvalidateRect(overlay, nullptr, FALSE);
+}
+
+void UpdateRainForCurrentOverlays()
+{
+    for (HWND overlay : g_app.overlays)
+    {
+        UpdateRainForOverlay(overlay);
+    }
+}
+
 void CaptureDismissInputBaseline()
 {
     GetCursorPos(&g_app.dismissStartCursor);
@@ -1481,9 +3047,20 @@ void BeginDismissWait()
     g_app.waitingDismissInput = true;
     KillTimer(g_app.mainWindow, kOverlayAnimationTimerId);
     UpdateOverlayAlpha(255);
+    if (!g_app.activeCodeRed)
+    {
+        if (g_app.config.weatherEffect == WeatherEffect::Snow)
+        {
+            EnableSnowEffectForCurrentOverlays();
+        }
+        else if (g_app.config.weatherEffect == WeatherEffect::Rain)
+        {
+            EnableRainEffectForCurrentOverlays();
+        }
+    }
     PauseWorkTimeTracking();
     CaptureDismissInputBaseline();
-    SetTimer(g_app.mainWindow, kDismissWaitTimerId, 40, nullptr);
+    SetTimer(g_app.mainWindow, kDismissWaitTimerId, 10, nullptr);
 }
 
 void CheckDismissInput()
@@ -1491,6 +3068,18 @@ void CheckDismissInput()
     if (!g_app.waitingDismissInput)
     {
         return;
+    }
+
+    if (!g_app.activeCodeRed)
+    {
+        if (g_app.config.weatherEffect == WeatherEffect::Snow)
+        {
+            UpdateSnowForCurrentOverlays();
+        }
+        else if (g_app.config.weatherEffect == WeatherEffect::Rain)
+        {
+            UpdateRainForCurrentOverlays();
+        }
     }
 
     POINT current{};
@@ -1512,6 +3101,12 @@ void CheckDismissInput()
     }
 }
 
+bool ShouldDismissCurrentReminderByEscape()
+{
+    const bool escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    return escapeDown && !g_app.overlayStartEscapeDown;
+}
+
 void DestroyOverlayWindows()
 {
     for (HWND overlay : g_app.overlays)
@@ -1521,6 +3116,7 @@ void DestroyOverlayWindows()
     g_app.overlays.clear();
     g_app.isShowingReminder = false;
     g_app.waitingDismissInput = false;
+    g_app.overlayStartEscapeDown = false;
     KillTimer(g_app.mainWindow, kOverlayAnimationTimerId);
     KillTimer(g_app.mainWindow, kDismissWaitTimerId);
 }
@@ -1537,6 +3133,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_NCHITTEST:
         return HTTRANSPARENT;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT:
     {
         PAINTSTRUCT ps{};
@@ -1544,6 +3142,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         RECT rect{};
         GetClientRect(hwnd, &rect);
+
+        HDC bufferDc = CreateCompatibleDC(hdc);
+        const int bufferWidth = std::max(1, static_cast<int>(rect.right - rect.left));
+        const int bufferHeight = std::max(1, static_cast<int>(rect.bottom - rect.top));
+        HBITMAP bufferBitmap = CreateCompatibleBitmap(hdc, bufferWidth, bufferHeight);
+        HBITMAP oldBitmap = static_cast<HBITMAP>(SelectObject(bufferDc, bufferBitmap));
 
         TRIVERTEX vertices[2]{};
         vertices[0].x = 0;
@@ -1563,11 +3167,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         vertices[1].Blue = static_cast<COLOR16>(GetBValue(bottomColor) << 8);
         vertices[1].Alpha = 0x0000;
         GRADIENT_RECT gradientRect{ 0, 1 };
-        GradientFill(hdc, vertices, 2, &gradientRect, 1, GRADIENT_FILL_RECT_V);
+        GradientFill(bufferDc, vertices, 2, &gradientRect, 1, GRADIENT_FILL_RECT_V);
 
-        SetBkMode(hdc, TRANSPARENT);
+        SetBkMode(bufferDc, TRANSPARENT);
         const COLORREF textColor = data ? data->textColor : g_app.config.textColor;
-        SetTextColor(hdc, textColor);
+        SetTextColor(bufferDc, textColor);
 
         const int height = rect.bottom - rect.top;
         const int sizePercent = std::clamp(data ? data->fontSizePercent : g_app.config.fontSizePercent, 50, 300);
@@ -1585,12 +3189,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         const std::wstring message = data ? data->message : L"\u8d77\u8eab\u6d3b\u52a8\u4e00\u4e0b";
 
-        RECT textRect{
-            rect.left + (rect.right - rect.left) / 10,
-            rect.top + (rect.bottom - rect.top) / 4,
-            rect.right - (rect.right - rect.left) / 10,
-            rect.bottom - (rect.bottom - rect.top) / 4
-        };
+        RECT textRect = GetOverlayTextRect(rect);
 
         struct RenderRun
         {
@@ -1607,10 +3206,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         auto measureChar = [&](wchar_t ch, bool useChineseFont) -> int
         {
             HFONT targetFont = useChineseFont ? chineseFont : englishFont;
-            HFONT old = static_cast<HFONT>(SelectObject(hdc, targetFont));
+            HFONT old = static_cast<HFONT>(SelectObject(bufferDc, targetFont));
             SIZE size{};
-            GetTextExtentPoint32W(hdc, &ch, 1, &size);
-            SelectObject(hdc, old);
+            GetTextExtentPoint32W(bufferDc, &ch, 1, &size);
+            SelectObject(bufferDc, old);
             return size.cx;
         };
 
@@ -1635,6 +3234,24 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const int textAreaWidth = static_cast<int>(textRect.right - textRect.left);
         const int textAreaHeight = static_cast<int>(textRect.bottom - textRect.top);
         const int maxWidth = std::max(100, textAreaWidth);
+        const int overlayWidth = static_cast<int>(rect.right - rect.left);
+        const int overlayHeight = static_cast<int>(rect.bottom - rect.top);
+        const int snowColumnWidth = data ? data->snowColumnWidth : 4;
+        const int snowColumnCount = std::max(1, (overlayWidth + snowColumnWidth - 1) / snowColumnWidth);
+        if (data)
+        {
+            if (static_cast<int>(data->snowTextTop.size()) != snowColumnCount)
+            {
+                data->snowTextTop.assign(static_cast<size_t>(snowColumnCount), -1);
+                data->snowTextSurfaceReady = false;
+            }
+            if (data->snowSurfaceWidth != overlayWidth || data->snowSurfaceHeight != overlayHeight)
+            {
+                data->snowSurfaceWidth = overlayWidth;
+                data->snowSurfaceHeight = overlayHeight;
+                data->snowTextSurfaceReady = false;
+            }
+        }
         std::vector<RenderLine> lines;
         RenderLine currentLine{};
         for (wchar_t ch : message)
@@ -1668,25 +3285,28 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         TEXTMETRICW tmZh{};
         TEXTMETRICW tmEn{};
-        HFONT old = static_cast<HFONT>(SelectObject(hdc, chineseFont));
-        GetTextMetricsW(hdc, &tmZh);
-        SelectObject(hdc, englishFont);
-        GetTextMetricsW(hdc, &tmEn);
-        SelectObject(hdc, old);
+        HFONT old = static_cast<HFONT>(SelectObject(bufferDc, chineseFont));
+        GetTextMetricsW(bufferDc, &tmZh);
+        SelectObject(bufferDc, englishFont);
+        GetTextMetricsW(bufferDc, &tmEn);
+        SelectObject(bufferDc, old);
 
         const int lineHeight = std::max(static_cast<int>(tmZh.tmHeight), static_cast<int>(tmEn.tmHeight)) + 4;
         const int textHeight = static_cast<int>(lines.size()) * lineHeight;
         int y = static_cast<int>(textRect.top) + std::max(0, (textAreaHeight - textHeight) / 2);
 
+        std::vector<POINT> lineOrigins;
+        lineOrigins.reserve(lines.size());
         for (const auto& line : lines)
         {
             int x = textRect.left + std::max(0, (maxWidth - line.width) / 2);
+            lineOrigins.push_back(POINT{ x, y });
             for (const auto& run : line.runs)
             {
                 HFONT targetFont = run.useChineseFont ? chineseFont : englishFont;
-                HFONT oldRun = static_cast<HFONT>(SelectObject(hdc, targetFont));
-                TextOutW(hdc, x, y, run.text.c_str(), static_cast<int>(run.text.size()));
-                SelectObject(hdc, oldRun);
+                HFONT oldRun = static_cast<HFONT>(SelectObject(bufferDc, targetFont));
+                TextOutW(bufferDc, x, y, run.text.c_str(), static_cast<int>(run.text.size()));
+                SelectObject(bufferDc, oldRun);
                 x += run.width;
             }
             y += lineHeight;
@@ -1696,6 +3316,531 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
 
+        if (data && (data->snowEnabled || data->rainEnabled) && !data->snowTextSurfaceReady)
+        {
+            data->snowTextTop.assign(static_cast<size_t>(snowColumnCount), -1);
+            data->snowTextBottom.assign(static_cast<size_t>(snowColumnCount), -1);
+            data->snowTextCapacity.assign(static_cast<size_t>(snowColumnCount), 0);
+            data->snowTextSegment.assign(static_cast<size_t>(snowColumnCount), -1);
+            data->snowTextAvalancheCooldown.assign(static_cast<size_t>(snowColumnCount), 0);
+            data->snowTextLayerTop.clear();
+            data->snowTextLayerBottom.clear();
+            data->snowTextLayerDepth.clear();
+            data->snowTextLayerCapacity.clear();
+            data->snowTextLayerReleaseCooldown.clear();
+            data->snowTextLayerInstability.clear();
+            data->snowTextLayerLooseness.clear();
+            data->snowTextLayerFracture.clear();
+            data->rainTextLayerDepth.clear();
+            data->rainTextLayerFlowCooldown.clear();
+
+            auto buildTextPath = [&]()
+            {
+                BeginPath(bufferDc);
+                for (size_t lineIndex = 0; lineIndex < lineOrigins.size() && lineIndex < lines.size(); ++lineIndex)
+                {
+                    int x = lineOrigins[lineIndex].x;
+                    const int pathY = lineOrigins[lineIndex].y;
+                    for (const auto& run : lines[lineIndex].runs)
+                    {
+                        HFONT targetFont = run.useChineseFont ? chineseFont : englishFont;
+                        HFONT oldRun = static_cast<HFONT>(SelectObject(bufferDc, targetFont));
+                        TextOutW(bufferDc, x, pathY, run.text.c_str(), static_cast<int>(run.text.size()));
+                        SelectObject(bufferDc, oldRun);
+                        x += run.width;
+                    }
+                }
+                EndPath(bufferDc);
+            };
+
+            HPEN outlinePen = CreatePen(PS_SOLID, 1, textColor);
+            HGDIOBJ oldOutlinePen = SelectObject(bufferDc, outlinePen);
+            HGDIOBJ oldOutlineBrush = SelectObject(bufferDc, GetStockObject(NULL_BRUSH));
+            buildTextPath();
+            StrokePath(bufferDc);
+            SelectObject(bufferDc, oldOutlineBrush);
+            SelectObject(bufferDc, oldOutlinePen);
+            DeleteObject(outlinePen);
+
+            buildTextPath();
+            HRGN glyphFillRegion = PathToRegion(bufferDc);
+
+            buildTextPath();
+            HPEN supportPen = CreatePen(PS_SOLID, 3, textColor);
+            HGDIOBJ oldSupportPen = SelectObject(bufferDc, supportPen);
+            WidenPath(bufferDc);
+            SelectObject(bufferDc, oldSupportPen);
+            DeleteObject(supportPen);
+            HRGN glyphSupportRegion = PathToRegion(bufferDc);
+            if (glyphSupportRegion)
+            {
+                for (size_t lineIndex = 0; lineIndex < lineOrigins.size() && lineIndex < lines.size(); ++lineIndex)
+                {
+                    std::vector<int> layerTop(static_cast<size_t>(snowColumnCount), -1);
+                    std::vector<int> layerBottom(static_cast<size_t>(snowColumnCount), -1);
+                    std::vector<int> layerDepth(static_cast<size_t>(snowColumnCount), 0);
+                    std::vector<int> layerCapacity(static_cast<size_t>(snowColumnCount), 0);
+                    std::vector<int> layerCooldown(static_cast<size_t>(snowColumnCount), 0);
+                    const int lineY = static_cast<int>(lineOrigins[lineIndex].y);
+                    const int bandTop = std::max(0, lineY - 4);
+                    const int bandBottom = std::min(overlayHeight - 1, lineY + lineHeight + 4);
+
+                    for (int column = 0; column < snowColumnCount; ++column)
+                    {
+                        const int xProbe = std::clamp(column * snowColumnWidth + (snowColumnWidth / 2), 0, std::max(0, overlayWidth - 1));
+                        bool inside = false;
+                        for (int probeY = bandTop; probeY <= bandBottom; ++probeY)
+                        {
+                            if (PtInRegion(glyphSupportRegion, xProbe, probeY))
+                            {
+                                layerTop[static_cast<size_t>(column)] = probeY;
+                                inside = true;
+                                layerBottom[static_cast<size_t>(column)] = probeY;
+                                break;
+                            }
+                        }
+                        if (inside)
+                        {
+                            for (int probeY = layerTop[static_cast<size_t>(column)] + 1; probeY <= bandBottom; ++probeY)
+                            {
+                                if (PtInRegion(glyphSupportRegion, xProbe, probeY))
+                                {
+                                    layerBottom[static_cast<size_t>(column)] = probeY;
+                                }
+                                else
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    bool hasLayer = false;
+                    for (int start = 0; start < snowColumnCount;)
+                    {
+                        if (layerTop[static_cast<size_t>(start)] < 0)
+                        {
+                            ++start;
+                            continue;
+                        }
+
+                        int end = start;
+                        while (end + 1 < snowColumnCount &&
+                            layerTop[static_cast<size_t>(end + 1)] >= 0 &&
+                            std::abs(layerTop[static_cast<size_t>(end + 1)] - layerTop[static_cast<size_t>(end)]) <= 5)
+                        {
+                            ++end;
+                        }
+
+                        const int runLength = end - start + 1;
+                        for (int column = start; column <= end; ++column)
+                        {
+                            const int distanceToEdge = std::min(column - start, end - column);
+                            layerCapacity[static_cast<size_t>(column)] = std::clamp(2 + distanceToEdge / 2, 2, 6);
+                            hasLayer = true;
+                        }
+
+                        start = end + 1;
+                    }
+
+                    if (hasLayer)
+                    {
+                        data->snowTextLayerTop.push_back(std::move(layerTop));
+                        data->snowTextLayerBottom.push_back(std::move(layerBottom));
+                        data->snowTextLayerDepth.push_back(std::move(layerDepth));
+                        data->snowTextLayerCapacity.push_back(std::move(layerCapacity));
+                        data->snowTextLayerReleaseCooldown.push_back(std::move(layerCooldown));
+                        data->snowTextLayerInstability.push_back(std::vector<float>(static_cast<size_t>(snowColumnCount), 0.0f));
+                        data->snowTextLayerLooseness.push_back(std::vector<float>(static_cast<size_t>(snowColumnCount), 0.0f));
+                        data->snowTextLayerFracture.push_back(std::vector<float>(static_cast<size_t>(snowColumnCount), 0.0f));
+                        data->rainTextLayerDepth.push_back(std::vector<int>(static_cast<size_t>(snowColumnCount), 0));
+                        data->rainTextLayerFlowCooldown.push_back(std::vector<int>(static_cast<size_t>(snowColumnCount), 0));
+                    }
+                }
+            }
+            if (glyphFillRegion)
+            {
+                DeleteObject(glyphFillRegion);
+            }
+            if (glyphSupportRegion)
+            {
+                DeleteObject(glyphSupportRegion);
+            }
+            data->snowTextSurfaceReady = true;
+        }
+
+        if (data && data->snowEnabled)
+        {
+            if (!g_app.snowRenderTarget && g_app.d2dFactory)
+            {
+                const D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
+                    D2D1_RENDER_TARGET_TYPE_HARDWARE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    0.0f,
+                    0.0f,
+                    D2D1_RENDER_TARGET_USAGE_NONE,
+                    D2D1_FEATURE_LEVEL_DEFAULT);
+                g_app.d2dFactory->CreateDCRenderTarget(&properties, &g_app.snowRenderTarget);
+            }
+
+            if (g_app.snowRenderTarget)
+            {
+                const HRESULT bindHr = g_app.snowRenderTarget->BindDC(bufferDc, &rect);
+                if (SUCCEEDED(bindHr))
+                {
+                    if (!g_app.snowBrush)
+                    {
+                        g_app.snowRenderTarget->CreateSolidColorBrush(
+                            D2D1::ColorF(245.0f / 255.0f, 248.0f / 255.0f, 252.0f / 255.0f, 1.0f),
+                            &g_app.snowBrush);
+                    }
+                    if (!g_app.flakeBrush)
+                    {
+                        g_app.snowRenderTarget->CreateSolidColorBrush(
+                            D2D1::ColorF(247.0f / 255.0f, 249.0f / 255.0f, 252.0f / 255.0f, 0.93f),
+                            &g_app.flakeBrush);
+                    }
+                    if (!g_app.rainBrush)
+                    {
+                        g_app.snowRenderTarget->CreateSolidColorBrush(
+                            D2D1::ColorF(120.0f / 255.0f, 180.0f / 255.0f, 245.0f / 255.0f, 0.58f),
+                            &g_app.rainBrush);
+                    }
+                    if (!g_app.rainDropBrush)
+                    {
+                        g_app.snowRenderTarget->CreateSolidColorBrush(
+                            D2D1::ColorF(185.0f / 255.0f, 220.0f / 255.0f, 255.0f / 255.0f, 0.72f),
+                            &g_app.rainDropBrush);
+                    }
+                }
+            }
+
+            auto shapeDepthAt = [&](const std::vector<int>& values, int index) -> float
+            {
+                return SmoothedSnowDepth(values, index);
+            };
+
+            auto drawBottomSnowPile = [&]()
+            {
+                if (!g_app.snowRenderTarget || !g_app.snowBrush || !g_app.d2dFactory)
+                {
+                    return;
+                }
+
+                std::vector<D2D1_POINT_2F> points;
+                points.reserve(static_cast<size_t>(snowColumnCount * 3) + 4);
+                points.push_back(D2D1::Point2F(0.0f, static_cast<float>(overlayHeight)));
+                const float firstTop = static_cast<float>(overlayHeight) - shapeDepthAt(data->snowBottomDepth, 0) * 1.15f;
+                points.push_back(D2D1::Point2F(0.0f, std::clamp(firstTop, 0.0f, static_cast<float>(overlayHeight))));
+                for (int column = 0; column < snowColumnCount; ++column)
+                {
+                    const float leftDepth = shapeDepthAt(data->snowBottomDepth, column) * 1.15f;
+                    const float rightDepth = shapeDepthAt(data->snowBottomDepth, std::min(snowColumnCount - 1, column + 1)) * 1.15f;
+                    const float x0 = static_cast<float>(column * snowColumnWidth);
+                    const float x1 = static_cast<float>(std::min(overlayWidth, (column + 1) * snowColumnWidth));
+                    const float y0 = std::clamp(static_cast<float>(overlayHeight) - leftDepth, 0.0f, static_cast<float>(overlayHeight));
+                    const float y1 = std::clamp(static_cast<float>(overlayHeight) - rightDepth, 0.0f, static_cast<float>(overlayHeight));
+                    const float xm = (x0 + x1) * 0.5f;
+                    const float ym = (y0 + y1) * 0.5f - std::fabs(y1 - y0) * 0.12f;
+                    points.push_back(D2D1::Point2F(xm, ym));
+                    points.push_back(D2D1::Point2F(x1, y1));
+                }
+                points.push_back(D2D1::Point2F(static_cast<float>(overlayWidth), static_cast<float>(overlayHeight)));
+
+                ID2D1PathGeometry* geometry = nullptr;
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(g_app.d2dFactory->CreatePathGeometry(&geometry)) && geometry &&
+                    SUCCEEDED(geometry->Open(&sink)) && sink)
+                {
+                    sink->BeginFigure(points.front(), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLines(points.data() + 1, static_cast<UINT32>(points.size() - 1));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    g_app.snowRenderTarget->FillGeometry(geometry, g_app.snowBrush);
+                }
+                SafeRelease(sink);
+                SafeRelease(geometry);
+            };
+
+            auto drawTextSnowCaps = [&]()
+            {
+                if (!g_app.snowRenderTarget || !g_app.snowBrush)
+                {
+                    return;
+                }
+
+                for (size_t layer = 0; layer < data->snowTextLayerTop.size(); ++layer)
+                {
+                    int start = 0;
+                    while (start < snowColumnCount)
+                    {
+                        if (data->snowTextLayerTop[layer][static_cast<size_t>(start)] < 0)
+                        {
+                            ++start;
+                            continue;
+                        }
+
+                        int end = start;
+                        while (end + 1 < snowColumnCount &&
+                            data->snowTextLayerTop[layer][static_cast<size_t>(end + 1)] >= 0 &&
+                            std::abs(
+                                data->snowTextLayerTop[layer][static_cast<size_t>(end + 1)] -
+                                data->snowTextLayerTop[layer][static_cast<size_t>(end)]) <= 5)
+                        {
+                            ++end;
+                        }
+
+                        std::vector<D2D1_POINT_2F> topPoints;
+                        std::vector<D2D1_POINT_2F> basePoints;
+                        topPoints.reserve(static_cast<size_t>((end - start + 1) * 2 + 2));
+                        basePoints.reserve(static_cast<size_t>(end - start + 2));
+                        bool hasSnow = false;
+                        topPoints.push_back(D2D1::Point2F(
+                            static_cast<float>(start * snowColumnWidth),
+                            static_cast<float>(data->snowTextLayerTop[layer][static_cast<size_t>(start)]) + 2.0f));
+
+                        for (int column = start; column <= end; ++column)
+                        {
+                            const float textTop = static_cast<float>(data->snowTextLayerTop[layer][static_cast<size_t>(column)]);
+                            const float rawDepth = SmoothedSnowDepth(data->snowTextLayerDepth[layer], column);
+                            const float depth = rawDepth * 0.64f;
+                            const float x0 = static_cast<float>(column * snowColumnWidth) - 1.1f;
+                            const float x1 = static_cast<float>(std::min(overlayWidth, (column + 1) * snowColumnWidth)) + 1.1f;
+                            const float y0 = textTop - depth + 1.75f;
+                            const float nextDepth = SmoothedSnowDepth(data->snowTextLayerDepth[layer], std::min(end, column + 1)) * 0.64f;
+                            const float nextTop = static_cast<float>(data->snowTextLayerTop[layer][static_cast<size_t>(std::min(end, column + 1))]);
+                            const float y1 = nextTop - nextDepth + 1.75f;
+                            const float xm = (x0 + x1) * 0.5f;
+                            const float crest = std::min(y0, y1) - std::fabs(y1 - y0) * 0.025f - std::min(0.35f, depth * 0.020f);
+                            topPoints.push_back(D2D1::Point2F(xm, crest));
+                            topPoints.push_back(D2D1::Point2F(x1, y1));
+                            hasSnow = hasSnow || rawDepth > 0.2f;
+                            basePoints.push_back(D2D1::Point2F(x1, textTop + 2.25f));
+                        }
+
+                        basePoints.push_back(D2D1::Point2F(
+                            static_cast<float>(start * snowColumnWidth),
+                            static_cast<float>(data->snowTextLayerTop[layer][static_cast<size_t>(start)]) + 2.25f));
+
+                        if (hasSnow)
+                        {
+                            ID2D1PathGeometry* geometry = nullptr;
+                            ID2D1GeometrySink* sink = nullptr;
+                            if (SUCCEEDED(g_app.d2dFactory->CreatePathGeometry(&geometry)) && geometry &&
+                                SUCCEEDED(geometry->Open(&sink)) && sink)
+                            {
+                                sink->BeginFigure(topPoints.front(), D2D1_FIGURE_BEGIN_FILLED);
+                                AddSmoothCurveToSink(sink, topPoints);
+                                for (auto it = basePoints.rbegin(); it != basePoints.rend(); ++it)
+                                {
+                                    sink->AddLine(*it);
+                                }
+                                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                sink->Close();
+                                g_app.snowRenderTarget->FillGeometry(geometry, g_app.snowBrush);
+                            }
+                            SafeRelease(sink);
+                            SafeRelease(geometry);
+                        }
+
+                        start = end + 1;
+                    }
+                }
+            };
+
+            auto drawBottomRainPool = [&]()
+            {
+                if (!g_app.snowRenderTarget || !g_app.rainBrush || !g_app.d2dFactory || !data->rainEnabled || data->rainBottomDepth.empty())
+                {
+                    return;
+                }
+
+                std::vector<D2D1_POINT_2F> points;
+                points.reserve(static_cast<size_t>(snowColumnCount) + 3);
+                points.push_back(D2D1::Point2F(0.0f, static_cast<float>(overlayHeight)));
+                points.push_back(D2D1::Point2F(0.0f, static_cast<float>(overlayHeight) - shapeDepthAt(data->rainBottomDepth, 0) * 0.65f));
+                for (int column = 0; column < snowColumnCount; ++column)
+                {
+                    const float x = static_cast<float>(std::min(overlayWidth, (column + 1) * snowColumnWidth));
+                    const float yTop = static_cast<float>(overlayHeight) - shapeDepthAt(data->rainBottomDepth, column) * 0.65f;
+                    points.push_back(D2D1::Point2F(x, yTop));
+                }
+                points.push_back(D2D1::Point2F(static_cast<float>(overlayWidth), static_cast<float>(overlayHeight)));
+
+                ID2D1PathGeometry* geometry = nullptr;
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(g_app.d2dFactory->CreatePathGeometry(&geometry)) && geometry &&
+                    SUCCEEDED(geometry->Open(&sink)) && sink)
+                {
+                    sink->BeginFigure(points.front(), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddLines(points.data() + 1, static_cast<UINT32>(points.size() - 1));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink->Close();
+                    g_app.snowRenderTarget->FillGeometry(geometry, g_app.rainBrush);
+                }
+                SafeRelease(sink);
+                SafeRelease(geometry);
+            };
+
+            auto drawTextRainCaps = [&]()
+            {
+                if (!g_app.snowRenderTarget || !g_app.rainBrush || !data->rainEnabled)
+                {
+                    return;
+                }
+
+                for (size_t layer = 0; layer < data->snowTextLayerTop.size() && layer < data->rainTextLayerDepth.size(); ++layer)
+                {
+                    int start = 0;
+                    while (start < snowColumnCount)
+                    {
+                        if (data->snowTextLayerTop[layer][static_cast<size_t>(start)] < 0)
+                        {
+                            ++start;
+                            continue;
+                        }
+
+                        int end = start;
+                        while (end + 1 < snowColumnCount &&
+                            data->snowTextLayerTop[layer][static_cast<size_t>(end + 1)] >= 0 &&
+                            std::abs(data->snowTextLayerTop[layer][static_cast<size_t>(end + 1)] -
+                                data->snowTextLayerTop[layer][static_cast<size_t>(end)]) <= 5)
+                        {
+                            ++end;
+                        }
+
+                        std::vector<D2D1_POINT_2F> points;
+                        points.reserve(static_cast<size_t>(end - start + 3));
+                        bool hasWater = false;
+                        points.push_back(D2D1::Point2F(
+                            static_cast<float>(start * snowColumnWidth),
+                            static_cast<float>(data->snowTextLayerTop[layer][static_cast<size_t>(start)])));
+
+                        for (int column = start; column <= end; ++column)
+                        {
+                            const int textTop = data->snowTextLayerTop[layer][static_cast<size_t>(column)];
+                            const int rawDepth = data->rainTextLayerDepth[layer][static_cast<size_t>(column)];
+                            const float depth = static_cast<float>(rawDepth) * 0.42f;
+                            const float x = static_cast<float>(std::min(overlayWidth, (column + 1) * snowColumnWidth));
+                            const float yTop = static_cast<float>(textTop) - depth;
+                            points.push_back(D2D1::Point2F(x, yTop));
+                            hasWater = hasWater || rawDepth > 0;
+                        }
+
+                        for (int column = end; column >= start; --column)
+                        {
+                            const float x = static_cast<float>(column * snowColumnWidth);
+                            const float yBase = static_cast<float>(data->snowTextLayerTop[layer][static_cast<size_t>(column)]);
+                            points.push_back(D2D1::Point2F(x, yBase));
+                        }
+
+                        if (hasWater)
+                        {
+                            ID2D1PathGeometry* geometry = nullptr;
+                            ID2D1GeometrySink* sink = nullptr;
+                            if (SUCCEEDED(g_app.d2dFactory->CreatePathGeometry(&geometry)) && geometry &&
+                                SUCCEEDED(geometry->Open(&sink)) && sink)
+                            {
+                                sink->BeginFigure(points.front(), D2D1_FIGURE_BEGIN_FILLED);
+                                sink->AddLines(points.data() + 1, static_cast<UINT32>(points.size() - 1));
+                                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                sink->Close();
+                                g_app.snowRenderTarget->FillGeometry(geometry, g_app.rainBrush);
+                            }
+                            SafeRelease(sink);
+                            SafeRelease(geometry);
+                        }
+
+                        start = end + 1;
+                    }
+                }
+            };
+
+            if (g_app.snowRenderTarget && g_app.snowBrush && g_app.flakeBrush)
+            {
+                g_app.snowRenderTarget->BeginDraw();
+                if (data->snowEnabled)
+                {
+                    drawBottomSnowPile();
+                    drawTextSnowCaps();
+
+                    for (const auto& flake : data->snowflakes)
+                    {
+                        const float alpha = std::clamp(flake.alpha, 0.1f, 1.0f);
+                        g_app.flakeBrush->SetOpacity(alpha);
+                        if (flake.source == OverlayWindowData::SnowflakeSource::TextSlide)
+                        {
+                            D2D1_MATRIX_3X2_F originalTransform{};
+                            g_app.snowRenderTarget->GetTransform(&originalTransform);
+                            g_app.snowRenderTarget->SetTransform(
+                                D2D1::Matrix3x2F::Rotation(flake.rotation * 57.29578f, D2D1::Point2F(flake.x, flake.y)) *
+                                originalTransform);
+                            const auto& lobes = flake.lobes.empty() ? flake.lobes : flake.lobes;
+                            if (lobes.empty())
+                            {
+                                const D2D1_ELLIPSE ellipse = D2D1::Ellipse(
+                                    D2D1::Point2F(flake.x, flake.y),
+                                    static_cast<float>(flake.radius),
+                                    static_cast<float>(flake.radius) * 0.78f);
+                                g_app.snowRenderTarget->FillEllipse(ellipse, g_app.flakeBrush);
+                            }
+                            else
+                            {
+                                for (const auto& lobe : lobes)
+                                {
+                                    g_app.flakeBrush->SetOpacity(std::clamp(flake.alpha * lobe.opacity, 0.18f, 1.0f));
+                                    const D2D1_ELLIPSE ellipse = D2D1::Ellipse(
+                                        D2D1::Point2F(flake.x + lobe.offsetX, flake.y + lobe.offsetY),
+                                        lobe.radiusX,
+                                        lobe.radiusY);
+                                    g_app.snowRenderTarget->FillEllipse(ellipse, g_app.flakeBrush);
+                                }
+                            }
+                            g_app.snowRenderTarget->SetTransform(originalTransform);
+                            g_app.flakeBrush->SetOpacity(alpha);
+                        }
+                        else
+                        {
+                            const D2D1_ELLIPSE ellipse = D2D1::Ellipse(
+                                D2D1::Point2F(flake.x, flake.y),
+                                static_cast<float>(flake.radius),
+                                static_cast<float>(flake.radius));
+                            g_app.snowRenderTarget->FillEllipse(ellipse, g_app.flakeBrush);
+                        }
+                    }
+                    g_app.flakeBrush->SetOpacity(0.93f);
+                }
+                else if (data->rainEnabled && g_app.rainBrush && g_app.rainDropBrush)
+                {
+                    drawBottomRainPool();
+                    drawTextRainCaps();
+
+                    for (const auto& drop : data->rainDrops)
+                    {
+                        g_app.rainDropBrush->SetOpacity(std::clamp(drop.alpha, 0.15f, 1.0f));
+                        const D2D1_POINT_2F startPoint = D2D1::Point2F(drop.x, drop.y);
+                        const D2D1_POINT_2F endPoint = D2D1::Point2F(drop.x - drop.vx * 0.03f, drop.y - drop.length);
+                        g_app.snowRenderTarget->DrawLine(startPoint, endPoint, g_app.rainDropBrush, drop.fromFlow ? 2.4f : 1.6f);
+                    }
+                    g_app.rainDropBrush->SetOpacity(0.72f);
+                }
+
+                const HRESULT endHr = g_app.snowRenderTarget->EndDraw();
+                if (endHr == D2DERR_RECREATE_TARGET)
+                {
+                    SafeRelease(g_app.snowBrush);
+                    SafeRelease(g_app.flakeBrush);
+                    SafeRelease(g_app.rainBrush);
+                    SafeRelease(g_app.rainDropBrush);
+                    SafeRelease(g_app.snowRenderTarget);
+                }
+            }
+        }
+
+        BitBlt(hdc, 0, 0, rect.right - rect.left, rect.bottom - rect.top, bufferDc, 0, 0, SRCCOPY);
+        SelectObject(bufferDc, oldBitmap);
+        DeleteObject(bufferBitmap);
+        DeleteDC(bufferDc);
         DeleteObject(chineseFont);
         DeleteObject(englishFont);
         EndPaint(hwnd, &ps);
@@ -1730,7 +3875,8 @@ BOOL CALLBACK CreateOverlayForMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM)
         g_app.activeVisual.textColor,
         g_app.activeVisual.chineseFontName,
         g_app.activeVisual.englishFontName,
-        g_app.activeVisual.fontSizePercent };
+        g_app.activeVisual.fontSizePercent,
+        false };
 
     HWND overlay = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -1840,6 +3986,7 @@ bool ShowReminderNow(bool codeRedMode)
 
     g_app.isShowingReminder = true;
     g_app.waitingDismissInput = false;
+    g_app.overlayStartEscapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
     g_app.animationStartTick = GetTickCount();
     SetTimer(g_app.mainWindow, kOverlayAnimationTimerId, 16, nullptr);
     return true;
@@ -1871,6 +4018,12 @@ void HandleScheduleTick()
 
 void UpdateAnimation()
 {
+    if (ShouldDismissCurrentReminderByEscape())
+    {
+        DestroyOverlayWindows();
+        return;
+    }
+
     if (g_app.activeCodeRed)
     {
         const int flashCycle = std::max(g_app.config.codeRedFlashCycleMs, 60);
@@ -2135,6 +4288,31 @@ void PopulateCodeRedMonitorControl(HWND hwnd, const ReminderConfig& config)
     SendMessageW(monitorCombo, CB_SETCURSEL, selectedIndex, 0);
 }
 
+void PopulateWeatherControl(HWND hwnd, const ReminderConfig& config)
+{
+    HWND effectCombo = GetDlgItem(hwnd, IDC_EFFECT_COMBO);
+    if (!effectCombo)
+    {
+        return;
+    }
+
+    SendMessageW(effectCombo, CB_RESETCONTENT, 0, 0);
+    SendMessageW(effectCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u5173\u95ed"));
+    SendMessageW(effectCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u4e0b\u96ea"));
+    SendMessageW(effectCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u4e0b\u96e8"));
+
+    int selectedIndex = 0;
+    if (config.weatherEffect == WeatherEffect::Snow)
+    {
+        selectedIndex = 1;
+    }
+    else if (config.weatherEffect == WeatherEffect::Rain)
+    {
+        selectedIndex = 2;
+    }
+    SendMessageW(effectCombo, CB_SETCURSEL, selectedIndex, 0);
+}
+
 void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
 {
     SetDlgItemInt(hwnd, IDC_INTERVAL_EDIT, config.intervalMinutes, FALSE);
@@ -2151,6 +4329,7 @@ void PopulateSettingsControls(HWND hwnd, const ReminderConfig& config)
     InvalidateRect(GetDlgItem(hwnd, IDC_TOP_COLOR_PREVIEW), nullptr, TRUE);
     InvalidateRect(GetDlgItem(hwnd, IDC_BOTTOM_COLOR_PREVIEW), nullptr, TRUE);
     InvalidateRect(GetDlgItem(hwnd, IDC_TEXT_COLOR_PREVIEW), nullptr, TRUE);
+    PopulateWeatherControl(hwnd, config);
     PopulateFontControls(hwnd, config);
     PopulateCodeRedMonitorControl(hwnd, config);
     PopulateAdapterControls(hwnd, config);
@@ -2176,55 +4355,58 @@ void CreateSettingsControls(HWND hwnd)
     CreateWindowW(L"STATIC", L"\u5cf0\u503c\u6301\u7eed\u65f6\u95f4\uff08\u6beb\u79d2\uff09", labelStyle, 20, 134, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(L"EDIT", L"", editStyle, 270, 132, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HOLD_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u4e2d\u6587\u5b57\u4f53", labelStyle, 20, 172, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 168, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHINESE_FONT_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5929\u6c14\u6548\u679c", labelStyle, 20, 172, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 168, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EFFECT_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u82f1\u6587\u5b57\u4f53", labelStyle, 20, 210, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 206, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ENGLISH_FONT_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u4e2d\u6587\u5b57\u4f53", labelStyle, 20, 210, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 206, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHINESE_FONT_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u5b57\u4f53\u5927\u5c0f\uff08%\uff09", labelStyle, 20, 248, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 244, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_EDIT)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u82f1\u6587\u5b57\u4f53", labelStyle, 20, 248, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 244, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ENGLISH_FONT_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u5468\u671f\uff08\u6beb\u79d2\uff09", labelStyle, 20, 286, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 282, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_MS_EDIT)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5b57\u4f53\u5927\u5c0f\uff08%\uff09", labelStyle, 20, 286, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 282, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FONT_SIZE_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u6b21\u6570", labelStyle, 20, 324, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"EDIT", L"", editStyle, 270, 320, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_COUNT_EDIT)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u5468\u671f\uff08\u6beb\u79d2\uff09", labelStyle, 20, 324, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 320, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_MS_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"Code Red \u663e\u793a\u5c4f\u5e55", labelStyle, 20, 362, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 358, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_MONITOR_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u95ea\u70c1\u6b21\u6570", labelStyle, 20, 362, 240, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"EDIT", L"", editStyle, 270, 358, 120, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_FLASH_COUNT_EDIT)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 400, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 396, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"Code Red \u663e\u793a\u5c4f\u5e55", labelStyle, 20, 400, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 396, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CODERED_MONITOR_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 438, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 434, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u7f51\u5361\u9009\u62e9\u6a21\u5f0f", labelStyle, 20, 438, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 434, 240, 220, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_MODE_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 476, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 472, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 472, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u624b\u52a8\u7f51\u5361", labelStyle, 20, 476, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"COMBOBOX", L"", comboStyle, 150, 472, 240, 260, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADAPTER_COMBO)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 514, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 510, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 510, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u9876\u90e8\u989c\u8272", labelStyle, 20, 514, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 510, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 510, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TOP_COLOR_PREVIEW)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u6587\u5b57\u989c\u8272", labelStyle, 20, 552, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 548, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_COLOR_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"STATIC", L"", previewStyle, 255, 548, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_COLOR_PREVIEW)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u5e95\u90e8\u989c\u8272", labelStyle, 20, 552, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 548, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 548, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BOTTOM_COLOR_PREVIEW)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 590, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 586, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 586, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 586, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 586, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u6587\u5b57\u989c\u8272", labelStyle, 20, 590, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"", buttonStyle, 130, 586, 110, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_COLOR_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"", previewStyle, 255, 586, 40, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEXT_COLOR_PREVIEW)), g_app.instance, nullptr);
 
-    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 624, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"STATIC", L"\u63a8\u8350\u914d\u8272", labelStyle, 20, 628, 100, 20, hwnd, nullptr, g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u62a4\u773c\u7eff", buttonStyle, 120, 624, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_GREEN)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6e05\u723d\u84dd", buttonStyle, 195, 624, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_BLUE)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6696\u6a59", buttonStyle, 270, 624, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_WARM)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u6df1\u7070", buttonStyle, 330, 624, 55, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PRESET_DARK)), g_app.instance, nullptr);
+
+    CreateWindowW(L"STATIC", L"\u63d0\u9192\u6587\u6848", labelStyle, 20, 662, 120, 20, hwnd, nullptr, g_app.instance, nullptr);
     CreateWindowW(
         L"EDIT",
         L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
         20,
-        650,
+        688,
         370,
         95,
         hwnd,
@@ -2232,9 +4414,9 @@ void CreateSettingsControls(HWND hwnd)
         g_app.instance,
         nullptr);
 
-    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 758, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 758, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
-    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 758, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u4fdd\u5b58", buttonStyle, 20, 796, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u53d6\u6d88", buttonStyle, 120, 796, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CANCEL_BUTTON)), g_app.instance, nullptr);
+    CreateWindowW(L"BUTTON", L"\u7acb\u5373\u6d4b\u8bd5", buttonStyle, 300, 796, 90, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TEST_BUTTON)), g_app.instance, nullptr);
 }
 
 bool ChooseConfigColor(HWND owner, COLORREF& color)
@@ -2324,6 +4506,16 @@ bool ReadSettingsFromControls(HWND hwnd, ReminderConfig& config)
     config.fontSizePercent = static_cast<int>(fontSizePercent);
     config.message = message;
     config.textColor = config.textColor;
+
+    HWND effectCombo = GetDlgItem(hwnd, IDC_EFFECT_COMBO);
+    const LRESULT effectIndex = effectCombo ? SendMessageW(effectCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
+    if (!effectCombo || effectIndex == CB_ERR)
+    {
+        MessageBoxW(hwnd, L"\u8bf7\u9009\u62e9\u5929\u6c14\u6548\u679c\u3002", L"ReminderApp", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    config.weatherEffect = (effectIndex == 1) ? WeatherEffect::Snow :
+        (effectIndex == 2) ? WeatherEffect::Rain : WeatherEffect::None;
 
     HWND codeRedMonitorCombo = GetDlgItem(hwnd, IDC_CODERED_MONITOR_COMBO);
     const LRESULT codeRedMonitorIndex = codeRedMonitorCombo ? SendMessageW(codeRedMonitorCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
@@ -2581,7 +4773,7 @@ void OpenSettingsWindow()
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         430,
-        920,
+        970,
         nullptr,
         nullptr,
         g_app.instance,
@@ -2682,10 +4874,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             DeleteObject(g_app.workTimeFont);
             g_app.workTimeFont = nullptr;
         }
+        SafeRelease(g_app.snowBrush);
+        SafeRelease(g_app.flakeBrush);
+        SafeRelease(g_app.rainBrush);
+        SafeRelease(g_app.rainDropBrush);
+        SafeRelease(g_app.snowRenderTarget);
+        SafeRelease(g_app.d2dFactory);
         CloseBroadcastSocket();
         if (g_app.settingsWindow && IsWindow(g_app.settingsWindow))
         {
             DestroyWindow(g_app.settingsWindow);
+        }
+        if (g_app.highResolutionTimerEnabled)
+        {
+            timeEndPeriod(1);
+            g_app.highResolutionTimerEnabled = false;
         }
         PostQuitMessage(0);
         return 0;
@@ -2748,6 +4951,20 @@ ATOM RegisterWindowClasses(HINSTANCE instance)
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 {
     SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+    if (timeBeginPeriod(1) == TIMERR_NOERROR)
+    {
+        g_app.highResolutionTimerEnabled = true;
+    }
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &g_app.d2dFactory)))
+    {
+        if (g_app.highResolutionTimerEnabled)
+        {
+            timeEndPeriod(1);
+            g_app.highResolutionTimerEnabled = false;
+        }
+        MessageBoxW(nullptr, L"Direct2D \u521d\u59cb\u5316\u5931\u8d25\u3002", L"ReminderApp", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     g_app.instance = instance;
     g_app.appIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
@@ -2781,6 +4998,12 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     if (!RegisterWindowClasses(instance))
     {
+        SafeRelease(g_app.d2dFactory);
+        if (g_app.highResolutionTimerEnabled)
+        {
+            timeEndPeriod(1);
+            g_app.highResolutionTimerEnabled = false;
+        }
         MessageBoxW(nullptr, L"\u7a97\u53e3\u7c7b\u6ce8\u518c\u5931\u8d25\u3002", L"ReminderApp", MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -2801,6 +5024,12 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     if (!hwnd)
     {
+        SafeRelease(g_app.d2dFactory);
+        if (g_app.highResolutionTimerEnabled)
+        {
+            timeEndPeriod(1);
+            g_app.highResolutionTimerEnabled = false;
+        }
         MessageBoxW(nullptr, L"\u4e3b\u7a97\u53e3\u521b\u5efa\u5931\u8d25\u3002", L"ReminderApp", MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -2813,6 +5042,13 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    SafeRelease(g_app.snowBrush);
+    SafeRelease(g_app.flakeBrush);
+    SafeRelease(g_app.rainBrush);
+    SafeRelease(g_app.rainDropBrush);
+    SafeRelease(g_app.snowRenderTarget);
+    SafeRelease(g_app.d2dFactory);
 
     return static_cast<int>(msg.wParam);
 }
